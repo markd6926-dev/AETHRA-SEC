@@ -31,12 +31,12 @@ from ...core.constants import (
     Topic,
 )
 from ...core.event_bus import EventBus, get_bus
-from ...core.exceptions import CaptureError
+from ...core.exceptions import CaptureError, PrivilegeError
 from ...core.service import BackgroundService
 from ...database.repositories import RepositoryBundle
 from ...utils.concurrency import RateLimiter
 from .analyzer import TrafficAnalyzer, TrafficSnapshot
-from .pyshark_adapter import BasePacketSource, build_source
+from .pyshark_adapter import BasePacketSource, SimulatedSource, build_source
 
 log = logging.getLogger(__name__)
 
@@ -76,6 +76,49 @@ class CaptureEngine(BackgroundService):
         self.persist = True
         self.dropped = 0
         self.batch_size = max(10, self.cfg.integrations.capture_persist_every)
+        #: Why live capture was abandoned, when it was. Surfaced in the UI so
+        #: a simulated badge always has a reason behind it.
+        self.last_source_error = ""
+
+    def _open_source(self) -> None:
+        """Open the packet source, degrading to simulation if the live one fails.
+
+        ``build_source`` can only test what is knowable up front -- pyshark
+        imported, tshark on PATH, capture privileges held. Opening the
+        interface is where the rest surfaces: an adapter that disappeared, a
+        driver that refuses, or PyShark failing against a Python it does not
+        support yet. Those arrived as a dead Live Traffic view, because a
+        failure here aborted the whole service.
+
+        Every other subsystem in the platform falls back to simulation and
+        badges itself; capture was the exception only because this path was
+        not covered. The fallback is still refused when the operator asked for
+        real capture explicitly, or disabled simulated mode -- silently
+        substituting generated packets for a lab exercise that requires real
+        ones would be far worse than failing.
+        """
+        try:
+            self.source.open(self.interface, self.bpf_filter)
+            return
+        except (CaptureError, PrivilegeError) as exc:
+            mode = (self.cfg.integrations.capture_mode or "auto").lower()
+            if mode == "real" or not self.cfg.security.allow_simulated_mode:
+                raise
+            if self.source.source_mode == SourceMode.SIMULATED:
+                raise          # already simulating; nothing left to fall back to
+
+            log.warning("Live capture could not open (%s) -- falling back to "
+                        "simulation", getattr(exc, "message", exc))
+            self.last_source_error = str(getattr(exc, "message", exc))
+
+        self._source = SimulatedSource(self.cfg)
+        self._source.open(self.interface, self.bpf_filter)
+        self.bus.publish(Topic.SERVICE_STATE, {
+            "service": self.name,
+            "display_name": self.display_name,
+            "state": str(ServiceState.RUNNING),
+            "error": f"Live capture unavailable: {self.last_source_error}",
+        }, source=self.name)
 
     # ------------------------------------------------------------- source --
     @property
@@ -114,7 +157,7 @@ class CaptureEngine(BackgroundService):
         self.persist = persist
 
     def on_start(self) -> None:
-        self.source.open(self.interface, self.bpf_filter)
+        self._open_source()
         self.interface = self.source.interface
         self.bpf_filter = self.source.bpf_filter
         self.analyzer.reset()

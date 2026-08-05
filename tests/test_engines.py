@@ -1,12 +1,15 @@
 """Scanning, packet, detection, correlation and mitigation engines."""
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
+import threading
 import time
 
 import pytest
 
 from aethra.core.constants import AttackCategory, Severity, SourceMode, Topic
+from aethra.core.exceptions import CaptureError
 from aethra.engines.correlation import CorrelationEngine
 from aethra.engines.correlation.rules import (
     BruteForceRule,
@@ -19,6 +22,7 @@ from aethra.engines.detection.categorizer import escalate, severity_for_priority
 from aethra.engines.detection.snort_client import SimulatedSnortClient
 from aethra.engines.mitigation import MitigationRecommender, knowledge_base
 from aethra.engines.packet import SimulatedSource, TrafficAnalyzer, classify
+from aethra.engines.packet.pyshark_adapter import _ensure_event_loop
 from aethra.engines.scanning import ScanEngine, ScanRequest, assess_host, assess_port
 
 
@@ -179,6 +183,111 @@ class TestScanEngine:
 # =========================================================================== #
 # Packet engine
 # =========================================================================== #
+class TestCaptureSourceFallback:
+    """Reported as "live traffic is not working" -- a dead Live Traffic view.
+
+    PyShark calls ``asyncio.get_event_loop()`` while building a capture, which
+    raises from Python 3.14 onward. The exception escaped ``on_start``, the
+    capture service never started, and the whole pillar was dead.
+    """
+
+    def _broken_live_source(self, cfg):
+        class BrokenLive(SimulatedSource):
+            source_mode = SourceMode.REAL
+
+            def open(self, interface="", bpf_filter=""):
+                raise CaptureError(
+                    "Failed to open the capture interface",
+                    detail="There is no current event loop in thread 'MainThread'.")
+        return BrokenLive(cfg)
+
+    def test_event_loop_helper_satisfies_the_call_pyshark_makes(self):
+        results = {}
+
+        def worker():
+            try:
+                asyncio.get_event_loop_policy().get_event_loop()
+                results["before"] = "loop already present"
+            except RuntimeError as exc:
+                results["before"] = str(exc)
+            _ensure_event_loop()
+            # Must not raise now -- this is the exact call that failed.
+            results["after"] = asyncio.get_event_loop_policy().get_event_loop()
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+
+        assert "no current event loop" in results["before"]
+        assert results["after"] is not None
+
+    def test_event_loop_helper_is_idempotent(self):
+        loops = []
+
+        def worker():
+            _ensure_event_loop()
+            loops.append(asyncio.get_event_loop_policy().get_event_loop())
+            _ensure_event_loop()
+            loops.append(asyncio.get_event_loop_policy().get_event_loop())
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+        assert loops[0] is loops[1], "a working loop was replaced"
+
+    def test_capture_falls_back_to_simulation_when_the_interface_will_not_open(
+            self, platform, admin):
+        engine = platform.capture_engine
+        engine._source = self._broken_live_source(engine.cfg)
+
+        assert platform.monitor.start("Ethernet", "") is True
+        time.sleep(0.4)
+        assert engine.is_running
+        assert engine.is_simulated
+        assert "Failed to open the capture interface" in engine.last_source_error
+        platform.monitor.stop()
+
+    def test_fallback_is_refused_when_real_capture_was_demanded(self, platform):
+        """A lab exercise that needs real packets must not get invented ones."""
+        engine = platform.capture_engine
+        engine._source = self._broken_live_source(engine.cfg)
+        engine.cfg.integrations.capture_mode = "real"
+        try:
+            with pytest.raises(CaptureError):
+                engine.on_start()
+        finally:
+            engine.cfg.integrations.capture_mode = "auto"
+
+    def test_fallback_is_refused_when_simulation_is_disabled(self, platform):
+        engine = platform.capture_engine
+        engine._source = self._broken_live_source(engine.cfg)
+        engine.cfg.security.allow_simulated_mode = False
+        try:
+            with pytest.raises(CaptureError):
+                engine.on_start()
+        finally:
+            engine.cfg.security.allow_simulated_mode = True
+
+    def test_start_failure_is_not_reported_as_already_running(self, platform, admin):
+        """The message that sent operators chasing a capture that was not there.
+
+        `start()` returns False both when a capture is genuinely live and when
+        `on_start()` raised; reporting them identically meant a failed start
+        said "Capture is already running" while the view read "Stopped".
+        """
+        engine = platform.capture_engine
+        engine._source = self._broken_live_source(engine.cfg)
+        engine.cfg.security.allow_simulated_mode = False
+        try:
+            with pytest.raises(CaptureError) as excinfo:
+                platform.monitor.start("Ethernet", "")
+        finally:
+            engine.cfg.security.allow_simulated_mode = True
+
+        assert not engine.is_running
+        assert "already running" not in str(excinfo.value).lower()
+
+
 class TestPacketClassification:
     @pytest.mark.parametrize("highest,transport,sport,dport,expected", [
         ("HTTP", "TCP", 51234, 80, "HTTP"),

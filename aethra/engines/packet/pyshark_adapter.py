@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import asyncio
 import os
 import random
 import shutil
@@ -137,6 +138,29 @@ class BasePacketSource(ABC):
 # =========================================================================== #
 # Real capture
 # =========================================================================== #
+def _ensure_event_loop() -> None:
+    """Give the calling thread a current asyncio event loop.
+
+    PySShark calls ``asyncio.get_event_loop_policy().get_event_loop()`` while
+    building a capture. That used to create a loop on demand; Python 3.10
+    deprecated it outside the main thread, 3.12 deprecated it everywhere, and
+    from 3.14 it raises::
+
+        RuntimeError: There is no current event loop in thread 'MainThread'.
+
+    PyShark has not caught up, so the loop has to exist before it looks. Every
+    thread needs its own -- a loop belongs to the thread that created it -- so
+    this is called both where the capture is built and where it is read.
+    """
+    try:
+        asyncio.get_event_loop_policy().get_event_loop()
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        log.debug("Created an asyncio event loop for thread %r",
+                  threading.current_thread().name)
+
+
 class PySharkSource(BasePacketSource):
     source_mode = SourceMode.REAL
 
@@ -170,6 +194,7 @@ class PySharkSource(BasePacketSource):
         try:
             # PyShark spawns tshark; each capture object owns its own asyncio
             # event loop, which is why the capture runs on its own thread.
+            _ensure_event_loop()
             self._capture = _pyshark.LiveCapture(
                 interface=self.interface,
                 bpf_filter=self.bpf_filter or None,
@@ -184,6 +209,9 @@ class PySharkSource(BasePacketSource):
     def packets(self) -> Iterator[Dict[str, Any]]:
         if self._capture is None:
             raise CaptureError("Capture source is not open")
+        # Runs on the capture reader thread, not the one that called open(),
+        # and PyShark reaches for a current event loop again here.
+        _ensure_event_loop()
         try:
             for raw in self._capture.sniff_continuously():
                 if self._stop.is_set():

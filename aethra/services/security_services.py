@@ -180,9 +180,20 @@ class MonitorService(_GuardedService):
                               user_id=self._user_id, persist=persist)
         started = self.engine.start()
         if not started:
+            # start() returns False for two different reasons, and reporting
+            # them as one sent operators chasing a capture that was not
+            # running: it refuses when a capture is genuinely live, and it
+            # also returns False when on_start() raised. Only the engine's
+            # own state can tell them apart.
+            if self.engine.is_running:
+                raise CaptureError(
+                    "Capture is already running",
+                    hint="Stop the current capture before starting a new one.")
             raise CaptureError(
-                "Capture is already running",
-                hint="Stop the current capture before starting a new one.")
+                "Could not start packet capture",
+                detail=self.engine.last_error or "the capture source failed to open",
+                hint="Run Settings > Diagnostics to check tshark, Npcap and "
+                     "capture privileges.")
         self._audit("CAPTURE_START", entity_type="capture",
                     entity_id=self.engine.capture_id or "",
                     detail=f"interface={self.engine.interface} filter={bpf_filter}")
