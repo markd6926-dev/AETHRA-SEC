@@ -1,0 +1,25 @@
+# AETHRA-SEC runtime dependencies
+#
+# Core UI
+customtkinter>=5.2.0
+pillow>=10.0.0
+
+# Charts (embedded in Tk canvases)
+matplotlib>=3.7.0
+
+# Database
+mysql-connector-python>=8.1.0
+
+# Security tool integrations
+python-nmap>=0.7.1          # requires Nmap installed and on PATH
+pyshark>=0.6                # requires Wireshark/tshark installed and on PATH
+
+# Reporting
+reportlab>=4.0.0
+openpyxl>=3.1.0
+
+# System metrics
+psutil>=5.9.0
+
+# Password hashing (falls back to hashlib.scrypt when unavailable)
+bcrypt>=4.0.1

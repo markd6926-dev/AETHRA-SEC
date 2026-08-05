@@ -1,0 +1,481 @@
+"""Authentication, access control, dashboard, reporting and the platform."""
+from __future__ import annotations
+
+import datetime as dt
+import os
+import time
+
+import pytest
+
+from aethra.core.constants import Permission, Role, Severity, ThreatStatus, Verdict
+from aethra.core.exceptions import (
+    AccountDisabled,
+    AccountLocked,
+    InvalidCredentials,
+    PermissionDenied,
+    ValidationError,
+    WeakPassword,
+)
+
+
+# =========================================================================== #
+# Authentication
+# =========================================================================== #
+class TestAuthentication:
+    def test_successful_login(self, platform):
+        context = platform.auth.login("admin", "Admin@123")
+        assert context.username == "admin"
+        assert context.is_admin
+        assert platform.auth.is_authenticated
+
+    def test_wrong_password_rejected(self, platform):
+        with pytest.raises(InvalidCredentials):
+            platform.auth.login("admin", "wrong-password")
+
+    def test_unknown_user_gives_the_same_message_as_wrong_password(self, platform):
+        """The login form must not be an account-enumeration oracle."""
+        with pytest.raises(InvalidCredentials) as unknown:
+            platform.auth.login("no-such-user", "whatever")
+        with pytest.raises(InvalidCredentials) as wrong:
+            platform.auth.login("admin", "whatever")
+        assert unknown.value.message == wrong.value.message
+
+    def test_lockout_after_repeated_failures(self, platform):
+        for _ in range(platform.cfg.security.max_failed_logins):
+            with pytest.raises((InvalidCredentials, AccountLocked)):
+                platform.auth.login("analyst", "wrong")
+        with pytest.raises(AccountLocked):
+            platform.auth.login("analyst", "Analyst@123")
+
+    def test_successful_login_resets_the_failure_counter(self, platform):
+        for _ in range(2):
+            with pytest.raises(InvalidCredentials):
+                platform.auth.login("analyst", "wrong")
+        platform.auth.login("analyst", "Analyst@123")
+        assert platform.repos.users.by_username("analyst").failed_attempts == 0
+
+    def test_disabled_account_refused(self, platform):
+        user = platform.repos.users.by_username("analyst")
+        platform.repos.users.set_active(user.id, False)
+        with pytest.raises(AccountDisabled):
+            platform.auth.login("analyst", "Analyst@123")
+
+    def test_login_is_audited(self, platform):
+        platform.auth.login("admin", "Admin@123")
+        assert platform.repos.audit.search(action="LOGIN")
+
+    def test_failed_login_is_audited(self, platform):
+        with pytest.raises(InvalidCredentials):
+            platform.auth.login("admin", "wrong")
+        entries = platform.repos.audit.search(action="LOGIN_FAILED")
+        assert entries and entries[0].result == "FAILURE"
+
+    def test_logout_closes_the_session(self, platform):
+        context = platform.auth.login("admin", "Admin@123")
+        token = context.session.token
+        platform.auth.logout()
+        assert not platform.auth.is_authenticated
+        assert platform.repos.sessions.by_token(token) is None
+
+    def test_expired_session_is_detected(self, platform):
+        context = platform.auth.login("admin", "Admin@123")
+        platform.repos.sessions.update_row(
+            context.session.id,
+            {"expires_at": dt.datetime.now() - dt.timedelta(minutes=1)})
+        assert platform.auth.touch() is False
+        assert not platform.auth.is_authenticated
+
+
+class TestPasswordManagement:
+    def test_change_password_requires_the_current_one(self, platform, admin):
+        with pytest.raises(InvalidCredentials):
+            platform.auth.change_password("wrong", "NewStr0ng!Pass", "NewStr0ng!Pass")
+
+    def test_change_password_enforces_the_policy(self, platform, admin):
+        with pytest.raises(WeakPassword):
+            platform.auth.change_password("Admin@123", "weak", "weak")
+
+    def test_change_password_rejects_reuse(self, platform, admin):
+        with pytest.raises(WeakPassword):
+            platform.auth.change_password("Admin@123", "Admin@123", "Admin@123")
+
+    def test_change_password_rejects_mismatch(self, platform, admin):
+        with pytest.raises(ValidationError):
+            platform.auth.change_password("Admin@123", "NewStr0ng!Pass", "Different1!")
+
+    def test_successful_change_allows_the_new_password(self, platform, admin):
+        platform.auth.change_password("Admin@123", "Rotat3d!Secret", "Rotat3d!Secret")
+        platform.auth.logout()
+        assert platform.auth.login("admin", "Rotat3d!Secret") is not None
+
+
+class TestAccessControl:
+    def test_analyst_cannot_manage_users(self, platform):
+        platform.auth.login("analyst", "Analyst@123")
+        with pytest.raises(PermissionDenied):
+            platform.auth.list_users()
+
+    def test_analyst_cannot_change_settings(self, platform):
+        platform.auth.login("analyst", "Analyst@123")
+        with pytest.raises(PermissionDenied):
+            platform.settings.set("x", 1)
+
+    def test_analyst_cannot_purge_logs(self, platform):
+        platform.auth.login("analyst", "Analyst@123")
+        with pytest.raises(PermissionDenied):
+            platform.logs.purge(30)
+
+    def test_analyst_cannot_back_up_the_database(self, platform):
+        platform.auth.login("analyst", "Analyst@123")
+        with pytest.raises(PermissionDenied):
+            platform.backups.backup()
+
+    def test_analyst_can_do_operational_work(self, platform):
+        platform.auth.login("analyst", "Analyst@123")
+        assert platform.scans.history() is not None
+        assert platform.detection.recent() is not None
+        assert platform.threats.open_threats() is not None
+
+    def test_unauthenticated_calls_are_refused(self, platform):
+        with pytest.raises(PermissionDenied):
+            platform.auth.require(Permission.SCAN_RUN)
+
+
+class TestUserAdministration:
+    def test_create_user(self, platform, admin):
+        user = platform.auth.create_user(
+            username="student1", password="L4bStud3nt!x", role=Role.USER,
+            full_name="Student One")
+        assert user.username == "student1" and not user.is_admin
+        assert user.must_change_password
+
+    def test_create_user_enforces_the_password_policy(self, platform, admin):
+        with pytest.raises(WeakPassword):
+            platform.auth.create_user(username="weakling", password="abc",
+                                      role=Role.USER)
+
+    def test_create_user_validates_the_username(self, platform, admin):
+        with pytest.raises(ValidationError):
+            platform.auth.create_user(username="!!", password="L4bStud3nt!x",
+                                      role=Role.USER)
+
+    def test_cannot_remove_the_last_administrator(self, platform, admin):
+        """Locking everyone out of user management is unrecoverable in-app."""
+        user = platform.repos.users.by_username("admin")
+        with pytest.raises(ValidationError):
+            platform.auth.update_user(user.id, role=Role.USER)
+
+    def test_can_demote_an_admin_when_another_exists(self, platform, admin):
+        second = platform.auth.create_user(
+            username="admin2", password="An0ther!Admin", role=Role.ADMIN)
+        updated = platform.auth.update_user(second.id, role=Role.USER)
+        assert not updated.is_admin
+
+    def test_cannot_delete_your_own_account(self, platform, admin):
+        with pytest.raises(ValidationError):
+            platform.auth.delete_user(admin.user_id)
+
+    def test_deactivation_preserves_history(self, platform, admin):
+        user = platform.auth.create_user(username="temp1",
+                                         password="T3mpUser!x", role=Role.USER)
+        platform.auth.delete_user(user.id)
+        assert platform.repos.users.find(user.id) is not None
+        assert not platform.repos.users.find(user.id).is_active
+
+    def test_user_changes_are_audited(self, platform, admin):
+        user = platform.auth.create_user(username="audited",
+                                         password="Aud1ted!Pass", role=Role.USER)
+        platform.auth.update_user(user.id, full_name="Renamed")
+        assert platform.repos.audit.search(action="USER_CREATE")
+        assert platform.repos.audit.search(action="USER_UPDATE")
+
+
+# =========================================================================== #
+# Operational services
+# =========================================================================== #
+class TestScanService:
+    def test_scan_requires_permission(self, platform):
+        with pytest.raises(PermissionDenied):
+            platform.scans.start("10.0.0.0/30")
+
+    def test_scan_start_and_history(self, platform, admin):
+        scan_id = platform.scans.start("10.50.0.0/30", profile="quick")
+        assert scan_id
+        deadline = time.time() + 25
+        while platform.scan_engine.is_running and time.time() < deadline:
+            time.sleep(0.2)
+        scan = platform.scans.details(scan_id)
+        assert scan.status in ("COMPLETED", "CANCELLED")
+        assert platform.scans.history()
+
+    def test_scan_is_audited(self, platform, admin):
+        platform.scans.start("10.50.0.0/30", profile="quick")
+        platform.scans.cancel()
+        assert platform.repos.audit.search(action="SCAN_START")
+
+    def test_comparing_a_scan_with_itself_is_refused(self, platform, admin):
+        with pytest.raises(ValidationError):
+            platform.scans.compare(1, 1)
+
+
+class TestMonitorService:
+    def test_capture_requires_permission(self, platform):
+        with pytest.raises(PermissionDenied):
+            platform.monitor.start()
+
+    def test_capture_lifecycle(self, platform, admin):
+        assert platform.monitor.start(persist=False)
+        time.sleep(1.2)
+        stats = platform.monitor.statistics()
+        assert stats["running"] and stats["simulated"]
+        assert stats["packets"] > 0
+        platform.monitor.stop()
+        assert not platform.capture_engine.is_running
+
+    def test_invalid_bpf_is_rejected(self, platform, admin):
+        with pytest.raises(ValidationError):
+            platform.monitor.start(bpf_filter="(tcp and port 80")
+
+    def test_capture_is_audited(self, platform, admin):
+        platform.monitor.start(persist=False)
+        platform.monitor.stop()
+        assert platform.repos.audit.search(action="CAPTURE_START")
+
+
+class TestDetectionAndThreats:
+    def _alert(self, platform):
+        return platform.repos.alerts.add({
+            "source": "SNORT", "signature": "Test brute force", "severity": "HIGH",
+            "category": "BRUTE_FORCE", "src_ip": "203.0.113.5",
+            "dst_ip": "10.0.0.1", "dst_port": 22, "ts": dt.datetime.now()})
+
+    def test_acknowledge_records_the_operator(self, platform, admin):
+        alert_id = self._alert(platform)
+        platform.detection.acknowledge(alert_id)
+        alert = platform.repos.alerts.find(alert_id)
+        assert alert.status == "ACKNOWLEDGED"
+        assert alert.acknowledged_by == admin.user_id
+
+    def test_verdict_feeds_the_accuracy_metrics(self, platform, admin):
+        alert_id = self._alert(platform)
+        platform.detection.set_verdict(alert_id, Verdict.FALSE_POSITIVE,
+                                       "benign scanner")
+        accuracy = platform.repos.feedback.accuracy()
+        assert accuracy["false_positive"] == 1
+        assert accuracy["samples"] == 1
+
+    def test_threat_status_change_is_audited(self, platform, admin):
+        threat_id = platform.repos.threats.create({
+            "threat_key": "BRUTE_FORCE", "title": "t", "category": "BRUTE_FORCE",
+            "severity": "HIGH"})
+        platform.threats.set_status(threat_id, ThreatStatus.RESOLVED, "patched")
+        assert platform.repos.audit.search(action="THREAT_STATUS")
+        assert platform.repos.threats.find(threat_id).status == "RESOLVED"
+
+    def test_threat_detail_includes_evidence_and_mitigation(self, platform, admin):
+        threat = platform.correlation_engine.evaluate_alert({
+            "signature": "SSH brute force login attempt",
+            "category": "BRUTE_FORCE", "severity": "HIGH",
+            "src_ip": "203.0.113.5", "dst_ip": "10.0.0.1", "dst_port": 22,
+            "ts": dt.datetime.now()})
+        detail = platform.threats.detail(threat.id)
+        assert detail["threat"].narrative
+        assert detail["evidence"]
+        assert detail["mitigations"]
+
+
+class TestMitigationService:
+    def test_catalogue_is_readable_by_any_operator(self, platform):
+        platform.auth.login("analyst", "Analyst@123")
+        assert platform.mitigations.catalogue()
+
+    def test_editing_requires_admin(self, platform):
+        platform.auth.login("analyst", "Analyst@123")
+        with pytest.raises(PermissionDenied):
+            platform.mitigations.save({"threat_key": "X", "title": "Y"})
+
+    def test_admin_can_add_a_custom_entry(self, platform, admin):
+        entry_id = platform.mitigations.save({
+            "threat_key": "CUSTOM_MQTT", "title": "MQTT exposed",
+            "category": "POLICY_VIOLATION", "severity": "HIGH",
+            "explanation": "Broker reachable", "immediate_action": "Firewall it"})
+        assert entry_id
+        assert platform.repos.mitigations.by_key("CUSTOM_MQTT") is not None
+
+    def test_builtin_entries_cannot_be_deleted(self, platform, admin):
+        entry = platform.repos.mitigations.by_key("BRUTE_FORCE")
+        with pytest.raises(ValidationError):
+            platform.mitigations.delete(entry.id)
+
+    def test_custom_entries_can_be_deleted(self, platform, admin):
+        entry_id = platform.mitigations.save({
+            "threat_key": "CUSTOM_TEMP", "title": "Temp",
+            "category": "UNKNOWN", "severity": "LOW"})
+        assert platform.mitigations.delete(entry_id)
+
+
+# =========================================================================== #
+# Dashboard and reporting
+# =========================================================================== #
+class TestDashboard:
+    def test_snapshot_on_an_empty_platform(self, platform, admin):
+        snapshot = platform.dashboard.snapshot()
+        assert snapshot.threat_level is not None
+        assert snapshot.open_threats == 0
+        assert len(snapshot.cards()) == 6
+
+    def test_snapshot_reflects_seeded_data(self, platform, admin):
+        from aethra.database.bootstrap import seed_demo_data
+
+        seed_demo_data(platform.repos, quiet=True)
+        snapshot = platform.dashboard.snapshot()
+        assert snapshot.open_threats > 0
+        assert snapshot.total_hosts > 0
+        assert snapshot.open_vulnerabilities > 0
+        assert snapshot.alert_severity
+
+    def test_snapshot_reports_simulated_subsystems(self, platform, admin):
+        snapshot = platform.dashboard.snapshot()
+        assert snapshot.simulated_subsystems
+
+    def test_accuracy_is_reported_as_unmeasurable_without_verdicts(self, platform,
+                                                                   admin):
+        """The platform must not grade its own homework."""
+        metrics = platform.dashboard.performance_metrics(hours=24)
+        assert metrics["detection"]["has_ground_truth"] is False
+        assert "No analyst verdicts" in metrics["detection"]["note"]
+
+    def test_accuracy_appears_once_verdicts_exist(self, platform, admin):
+        platform.repos.feedback.record(verdict=Verdict.TRUE_POSITIVE)
+        metrics = platform.dashboard.performance_metrics(hours=24)
+        assert metrics["detection"]["has_ground_truth"] is True
+        assert metrics["detection"]["precision"] == 100.0
+
+    def test_status_sample_is_persisted(self, platform, admin):
+        platform.dashboard.record_status()
+        assert platform.repos.status.latest() is not None
+
+
+class TestReporting:
+    @pytest.fixture(autouse=True)
+    def _seed(self, platform, admin):
+        from aethra.database.bootstrap import seed_demo_data
+
+        seed_demo_data(platform.repos, quiet=True)
+
+    @pytest.mark.parametrize("fmt", ["PDF", "XLSX", "CSV"])
+    def test_full_report_in_every_format(self, platform, fmt):
+        report = platform.reports.generate("FULL", fmt, days=7)
+        assert os.path.isfile(report.file_path)
+        assert report.size_bytes > 0
+        assert report.checksum
+
+    @pytest.mark.parametrize("report_type",
+                             ["FULL", "EXECUTIVE", "THREAT", "TRAFFIC"])
+    def test_every_report_type(self, platform, report_type):
+        report = platform.reports.generate(report_type, "PDF", days=7)
+        assert os.path.isfile(report.file_path)
+
+    def test_scan_report_needs_a_scan(self, platform):
+        with pytest.raises(ValidationError):
+            platform.reports.generate("SCAN", "PDF")
+
+    def test_scan_report_with_a_scan(self, platform):
+        scan = platform.repos.scans.latest()
+        report = platform.reports.generate("SCAN", "PDF", scan_id=scan.id)
+        assert os.path.isfile(report.file_path)
+
+    def test_unknown_type_is_rejected(self, platform):
+        with pytest.raises(ValidationError):
+            platform.reports.generate("NONSENSE", "PDF")
+
+    def test_report_is_recorded_and_audited(self, platform):
+        platform.reports.generate("EXECUTIVE", "PDF", days=1)
+        assert platform.reports.history()
+        assert platform.repos.audit.search(action="REPORT_GENERATE")
+
+    def test_delete_removes_record_and_file(self, platform):
+        report = platform.reports.generate("EXECUTIVE", "CSV", days=1)
+        path = report.file_path
+        platform.reports.delete(report.id)
+        assert not os.path.isfile(path)
+        assert platform.repos.reports.find(report.id) is None
+
+
+# =========================================================================== #
+# Maintenance and platform
+# =========================================================================== #
+class TestBackup:
+    def test_backup_creates_a_verifiable_file(self, platform, admin):
+        result = platform.backups.backup()
+        assert os.path.isfile(result["path"])
+        assert result["size"] > 0 and result["checksum"]
+
+    def test_backup_is_listed_and_audited(self, platform, admin):
+        platform.backups.backup()
+        assert platform.backups.list_backups()
+        assert platform.repos.audit.search(action="DATABASE_BACKUP")
+
+    def test_delete_outside_backup_directory_is_refused(self, platform, admin):
+        with pytest.raises(ValidationError):
+            platform.backups.delete_backup("/etc/passwd")
+
+
+class TestHealth:
+    def test_sample_has_the_expected_shape(self, platform):
+        sample = platform.health.sample()
+        for key in ("cpu_percent", "memory_percent", "disk_percent", "database"):
+            assert key in sample
+
+    def test_diagnostics_cover_every_dependency(self, platform):
+        checks = {row["check"] for row in platform.health.diagnostics()}
+        assert "Database connection" in checks
+        assert any("Nmap" in c for c in checks)
+        assert any("Wireshark" in c or "tshark" in c for c in checks)
+        assert any("Snort" in c for c in checks)
+
+    def test_retention_removes_expired_rows(self, platform):
+        platform.repos.logs.write(level="INFO", message="ancient")
+        platform.repos.db.execute(
+            "UPDATE logs SET ts = %s WHERE message = %s",
+            (dt.datetime.now() - dt.timedelta(days=500), "ancient"))
+        removed = platform.health.run_retention()
+        assert removed.get("logs", 0) >= 1
+
+
+class TestPlatform:
+    def test_builds_every_subsystem(self, platform):
+        for attribute in ("auth", "dashboard", "scans", "monitor", "detection",
+                          "threats", "mitigations", "reports", "logs",
+                          "settings", "backups", "health"):
+            assert getattr(platform, attribute) is not None
+
+    def test_reports_simulated_subsystems(self, platform):
+        simulated = platform.simulated_subsystems()
+        assert any("Nmap" in s for s in simulated)
+        assert any("PyShark" in s for s in simulated)
+        assert any("Snort" in s for s in simulated)
+
+    def test_integration_status(self, platform):
+        status = platform.integration_status()
+        for key in ("nmap", "pyshark", "snort", "database"):
+            assert key in status
+
+    def test_background_services_start_and_stop(self, platform, admin):
+        results = platform.start_background_services(capture=False,
+                                                     user_id=admin.user_id)
+        assert results.get("correlation") and results.get("health")
+        time.sleep(0.4)
+        platform.shutdown()
+        assert not platform.started
+
+    def test_capture_feeds_the_detectors(self, platform, admin):
+        """The heuristics must see the same packets the monitor does."""
+        platform.start_background_services(capture=True, user_id=admin.user_id)
+        time.sleep(2.0)
+        assert platform.capture_engine.analyzer.total_packets > 0
+        platform.stop_monitoring()
+
+    def test_shutdown_is_idempotent(self, platform):
+        platform.shutdown()
+        platform.shutdown()      # must not raise
