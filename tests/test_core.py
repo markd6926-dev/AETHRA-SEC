@@ -261,6 +261,59 @@ class TestBackgroundService:
         assert service.errors > 0
         service.stop()
 
+    def test_is_running_agrees_with_what_start_enforces(self):
+        """The invariant behind a console lockout that shipped once.
+
+        `start()` refuses when the thread is alive; `is_running` used to ask
+        whether the state was RUNNING or PAUSED. A cycle that raises sets
+        ERROR and leaves the loop alive, so the two disagreed precisely when
+        something was wrong: the traffic view read `is_running`, drew
+        "Stopped" and a Start button, and pressing it raised "Capture is
+        already running" -- with no Stop button drawn, and no way out.
+        """
+        service = _Counter(EventBus(), fail=True)
+        service.start()
+        time.sleep(0.1)
+        assert str(service.state) == "ERROR"
+        # If start() would refuse, is_running has to say so.
+        assert service.is_running is True
+        assert service.is_degraded is True
+        assert service.is_healthy is False
+        service.stop()
+
+    def test_a_failing_service_can_still_be_stopped(self):
+        service = _Counter(EventBus(), fail=True)
+        service.start()
+        time.sleep(0.1)
+        service.stop()
+        assert service.is_running is False
+        assert not (service._thread and service._thread.is_alive())
+
+    def test_starting_a_failing_service_restarts_it(self):
+        """Pressing Start on a broken service is a request to recover it."""
+        service = _Counter(EventBus(), fail=True)
+        service.start()
+        time.sleep(0.1)
+        assert service.is_degraded
+
+        service.fail = False              # the underlying fault clears
+        assert service.start() is True    # not "already running"
+        time.sleep(0.1)
+        assert service.is_healthy
+        service.stop()
+
+    def test_registry_stops_a_failing_service(self):
+        """A skipped shutdown leaves the thread writing into a closing DB."""
+        registry = ServiceRegistry()
+        bus = EventBus()
+        broken = _Counter(bus, fail=True)
+        registry.register(broken)
+        registry.start()
+        time.sleep(0.1)
+        assert str(broken.state) == "ERROR"
+        registry.stop_all()
+        assert not (broken._thread and broken._thread.is_alive())
+
     def test_registry_stops_in_reverse_order(self):
         registry = ServiceRegistry()
         bus = EventBus()

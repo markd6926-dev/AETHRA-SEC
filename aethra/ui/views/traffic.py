@@ -280,7 +280,15 @@ class TrafficView(BaseView):
         running = stats.get("running")
         text = "Stopped"
         colour = palette.text_faint
-        if running:
+        if stats.get("degraded"):
+            # Alive but its cycles are failing, so no packets are arriving.
+            # Saying "Stopped" here sends the operator to press Start, which
+            # cannot help; naming the fault points at what actually needs
+            # fixing.
+            error = stats.get("last_error") or "the capture cycle is failing"
+            text = f"Capture error  ·  {error}  ·  press Stop, then Start"
+            colour = palette.critical
+        elif running:
             text = (f"Capturing on {stats.get('interface', '?')}"
                     + (f"  ·  filter: {stats['filter']}" if stats.get("filter") else "")
                     + (f"  ·  baseline {stats.get('baseline_pps', 0):.0f} pps"))

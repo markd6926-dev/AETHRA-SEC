@@ -180,7 +180,9 @@ class MonitorService(_GuardedService):
                               user_id=self._user_id, persist=persist)
         started = self.engine.start()
         if not started:
-            raise CaptureError("Capture is already running")
+            raise CaptureError(
+                "Capture is already running",
+                hint="Stop the current capture before starting a new one.")
         self._audit("CAPTURE_START", entity_type="capture",
                     entity_id=self.engine.capture_id or "",
                     detail=f"interface={self.engine.interface} filter={bpf_filter}")
@@ -209,6 +211,9 @@ class MonitorService(_GuardedService):
         snapshot = self.engine.analyzer.snapshot()
         return {
             "running": self.engine.is_running,
+            "degraded": self.engine.is_degraded,
+            "state": str(self.engine.state),
+            "last_error": self.engine.last_error,
             "paused": self.engine.state.value == "PAUSED",
             "interface": self.engine.interface,
             "filter": self.engine.bpf_filter,
