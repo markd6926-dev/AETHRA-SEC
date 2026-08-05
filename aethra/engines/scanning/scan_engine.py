@@ -97,8 +97,21 @@ class ScanEngine:
         return self.adapter.source_mode == SourceMode.SIMULATED
 
     def availability(self) -> Dict[str, Any]:
+        """Describe the scanner without ever raising.
+
+        This is what the health monitor and the diagnostics screen call, so it
+        has to survive the case it exists to report. Building the adapter
+        raises when the tool is missing and simulation is disallowed -- letting
+        that escape took down the health service every cycle, which is the
+        wrong way round: a monitor must not die because the thing it monitors
+        is broken.
+        """
         info = BaseNmapAdapter.availability()
-        info["mode"] = str(self.source_mode)
+        try:
+            info["mode"] = str(self.source_mode)
+        except Exception as exc:
+            info["mode"] = "UNAVAILABLE"
+            info["error"] = getattr(exc, "message", str(exc))
         return info
 
     # ------------------------------------------------------------- status --

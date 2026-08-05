@@ -10,6 +10,8 @@ rem    run.bat check      environment diagnostic, no GUI
 rem    run.bat capture-test   ask tshark directly why no packets arrive
 rem    run.bat seed       regenerate the demo dataset
 rem    run.bat reset      drop the database and rebuild it with demo data
+rem    run.bat clean      drop the database and rebuild it EMPTY -- no demo
+rem                       data, so everything you see came from your network
 rem    run.bat install    reinstall dependencies
 rem    run.bat test       run the test suite
 rem    run.bat admin      restart elevated, for real scanning and capture
@@ -145,6 +147,16 @@ if /i "%ACTION%"=="reset" (
     goto done
 )
 
+if /i "%ACTION%"=="clean" (
+    echo  [*] Rebuilding the database with no demo data...
+    %PYEXE% -m aethra.database.bootstrap --reset
+    if errorlevel 1 goto fail
+    echo done> "%DBSTAMP%"
+    echo  [ok] Database is empty apart from roles, the admin account and the
+    echo       mitigation knowledge base. Every row from here on is yours.
+    goto done
+)
+
 if /i "%ACTION%"=="seed" (
     echo  [*] Regenerating the demo dataset...
     %PYEXE% -m aethra.database.bootstrap --seed
@@ -244,6 +256,7 @@ echo    run.bat check      environment diagnostic, no GUI
 echo    run.bat capture-test [iface]   ask tshark why no packets arrive
 echo    run.bat seed       regenerate the demo dataset
 echo    run.bat reset      drop the database and rebuild with demo data
+echo    run.bat clean      drop the database and rebuild it EMPTY (no demo data)
 echo    run.bat install    reinstall dependencies
 echo    run.bat test       run the test suite
 echo    run.bat admin      restart elevated, for real scanning and capture

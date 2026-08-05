@@ -136,8 +136,20 @@ class CaptureEngine(BackgroundService):
         return self.source_mode == SourceMode.SIMULATED
 
     def availability(self) -> Dict[str, Any]:
+        """Describe the capture source without ever raising.
+
+        Building the source raises when tshark is missing and simulation is
+        disallowed. This method is what the health monitor calls, so it must
+        report that state rather than propagate it.
+        """
         info = BasePacketSource.availability()
-        info["mode"] = str(self.source_mode)
+        try:
+            info["mode"] = str(self.source_mode)
+        except Exception as exc:
+            info["mode"] = "UNAVAILABLE"
+            info["error"] = getattr(exc, "message", str(exc))
+        if self.last_source_error:
+            info["fallback_reason"] = self.last_source_error
         return info
 
     def add_hook(self, hook: PacketHook) -> None:

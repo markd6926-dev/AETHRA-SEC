@@ -46,6 +46,10 @@ class DashboardSnapshot:
     ids_status: str = "STOPPED"
     scan_status: str = "IDLE"
     simulated_subsystems: List[str] = field(default_factory=list)
+    #: SQLite instead of MySQL. A storage-engine difference, not a data one.
+    sqlite_fallback: bool = False
+    #: Seeded demo packets still present. Generated, not observed.
+    demo_rows: int = 0
 
     # host and system metrics
     cpu_percent: float = 0.0
@@ -143,6 +147,8 @@ class DashboardSnapshot:
             "ids_status": self.ids_status,
             "db_status": self.db_status,
             "simulated": self.simulated_subsystems,
+            "sqlite_fallback": self.sqlite_fallback,
+            "demo_rows": self.demo_rows,
         }
 
 
@@ -223,9 +229,28 @@ class DashboardService:
             snap.scan_status = "RUNNING" if engine.is_running else "IDLE"
             if engine.is_simulated:
                 simulated.append("Vulnerability Assessment")
-        if self.repos.db.dialect == "sqlite":
-            simulated.append("Database (SQLite fallback)")
+        # Deliberately NOT listed as simulated: SQLite is a real database
+        # faithfully storing real observations. Naming it in a "simulation
+        # mode" warning told operators their data was invented when only the
+        # storage engine had changed -- a different, and much less alarming,
+        # fact. It is reported separately.
+        snap.sqlite_fallback = self.repos.db.dialect == "sqlite"
         snap.simulated_subsystems = sorted(set(simulated))
+
+        # Seeded demo rows are the other source of generated data, and the one
+        # most likely to be mistaken for the operator's own network: they are
+        # already in the database before any subsystem runs.
+        # Counted from capture_sessions and scans, which carry source_mode.
+        # `packets` does not -- a packet inherits its capture's mode, so the
+        # marker lives once on the session rather than on every row.
+        snap.demo_rows = 0
+        for table in ("capture_sessions", "scans", "alerts"):
+            try:
+                snap.demo_rows += self.repos.db.scalar(
+                    f"SELECT COUNT(*) FROM {table} WHERE source_mode = %s",
+                    ("SIMULATED",)) or 0
+            except Exception as exc:      # pragma: no cover - defensive
+                log.debug("Could not count simulated rows in %s: %s", table, exc)
 
     def _system(self, snap: DashboardSnapshot) -> None:
         if self.platform is not None and getattr(self.platform, "health", None):
