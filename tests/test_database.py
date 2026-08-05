@@ -23,6 +23,63 @@ class TestSchema:
         assert "CREATE TABLE" in schema.render_schema(schema.MYSQL)
         assert "CREATE TABLE" in schema.render_schema(schema.SQLITE)
 
+    def test_create_database_is_opt_in(self):
+        """The application connects to a database that already exists.
+
+        Its credentials should not carry CREATE DATABASE rights, so the
+        preamble must never appear in the DDL the application itself renders.
+        """
+        assert "CREATE DATABASE" not in schema.render_schema(schema.MYSQL)
+        assert "CREATE DATABASE" in schema.render_schema(
+            schema.MYSQL, create_database=True)
+
+    def test_create_database_names_the_configured_schema(self):
+        sql = schema.render_schema(schema.MYSQL, create_database=True)
+        assert f"CREATE DATABASE IF NOT EXISTS `{schema.DATABASE_NAME}`" in sql
+        assert f"USE `{schema.DATABASE_NAME}`;" in sql
+        # utf8mb4 matters: hostnames, service banners and packet summaries all
+        # carry text this platform does not control.
+        assert "utf8mb4" in sql
+
+        custom = schema.render_schema(schema.MYSQL, create_database=True,
+                                      database_name="aethra_lab2")
+        assert "`aethra_lab2`" in custom
+
+    def test_sqlite_has_no_create_database_statement(self):
+        """SQLite has no server -- the file is the database.
+
+        Emitting anything executable here would fail on the one dialect that
+        is meant to need no setup at all, so the preamble is comment-only.
+        """
+        preamble = schema.render_create_database(schema.SQLITE)
+        # Checked line by line rather than by searching for the phrase: the
+        # preamble explains its own absence, so "CREATE DATABASE" legitimately
+        # appears inside the comment text.
+        for line in preamble.splitlines():
+            assert not line.strip() or line.lstrip().startswith("--"), \
+                f"executable SQL in the SQLite preamble: {line!r}"
+
+        # And the full SQLite render stays executable, preamble included.
+        connection = sqlite3.connect(":memory:")
+        connection.executescript(
+            schema.render_schema(schema.SQLITE, create_database=True))
+        # sqlite_% excluded: SQLite adds sqlite_sequence of its own accord to
+        # track AUTOINCREMENT, and it is not part of this schema.
+        count = connection.execute(
+            "SELECT COUNT(*) FROM sqlite_master "
+            "WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchone()[0]
+        assert count == len(schema.TABLES)
+
+    def test_committed_install_script_matches_the_schema(self):
+        published = Path(__file__).resolve().parents[1] / "docs" / "install_mysql.sql"
+        if not published.exists():
+            pytest.skip("docs/install_mysql.sql is not present in this checkout")
+        assert published.read_text(encoding="utf-8") == schema.render_schema(
+            schema.MYSQL, create_database=True), \
+            ("docs/install_mysql.sql is out of date -- regenerate with "
+             "python -m aethra.database.schema --dialect mysql "
+             "--create-database --out docs/install_mysql.sql")
+
     def test_sqlite_schema_actually_executes(self):
         connection = sqlite3.connect(":memory:")
         connection.executescript(schema.render_schema(schema.SQLITE))

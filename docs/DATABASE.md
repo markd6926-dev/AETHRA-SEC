@@ -268,16 +268,58 @@ Settings → Maintenance.
 
 ## 8. Setup
 
-```bash
-# MySQL
-mysql -u root -p
-CREATE DATABASE aethra_sec CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-CREATE USER 'aethra'@'localhost' IDENTIFIED BY 'a-strong-password';
-GRANT ALL PRIVILEGES ON aethra_sec.* TO 'aethra'@'localhost';
-FLUSH PRIVILEGES;
+The application never issues `CREATE DATABASE` — it connects to a database that
+already exists, and the account it runs under should not hold the privilege to
+create one. Creating the database is a one-time administrative step.
 
-# then, from the project root
+### Option A — run the generated install script
+
+[`install_mysql.sql`](install_mysql.sql) is the complete script: `CREATE
+DATABASE`, `USE`, then all 27 tables with their keys and indexes. It is safe to
+re-run; every statement is `IF NOT EXISTS`.
+
+```bash
+mysql -u root -p < docs/install_mysql.sql
+
+# then grant the application its own account
+mysql -u root -p -e "
+  CREATE USER 'aethra'@'localhost' IDENTIFIED BY 'a-strong-password';
+  GRANT ALL PRIVILEGES ON aethra_sec.* TO 'aethra'@'localhost';
+  FLUSH PRIVILEGES;"
+
+# and load reference data and the demo dataset
 python -m aethra.database.bootstrap --seed
+```
+
+Regenerate the script, or point it at a different schema name, with:
+
+```bash
+python -m aethra.database.schema --dialect mysql --create-database \
+       --out docs/install_mysql.sql
+python -m aethra.database.schema --dialect mysql --create-database \
+       --database-name aethra_lab2
+```
+
+[`schema_mysql.sql`](schema_mysql.sql) is the same table DDL without the
+`CREATE DATABASE` preamble, for loading into a database that already exists.
+
+### Option B — let bootstrap do it
+
+If the database already exists, `bootstrap` creates the schema itself and no SQL
+file is needed:
+
+```bash
+mysql -u root -p -e "CREATE DATABASE aethra_sec
+     CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+python -m aethra.database.bootstrap --seed
+```
+
+### SQLite
+
+There is nothing to create. The file *is* the database, made on first open:
+
+```bash
+python -m aethra.database.bootstrap --seed     # writes data/aethra.sqlite3
 ```
 
 `bootstrap` creates the schema, seeds roles, permissions, the two default
