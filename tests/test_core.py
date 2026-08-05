@@ -319,8 +319,19 @@ class TestCrypto:
         assert not result.ok
 
     def test_generated_password_satisfies_policy(self):
-        for _ in range(20):
-            assert crypto.check_password(crypto.generate_password()).ok
+        # 20 draws missed a roughly 1-in-300 defect (a repeated-character run
+        # the generator allowed and the policy rejected) for most of a run.
+        # 2000 makes a regression of that size a certainty, not a coin flip.
+        for _ in range(2000):
+            password = crypto.generate_password()
+            result = crypto.check_password(password)
+            assert result.ok, f"{password!r} rejected: {result.problems}"
+
+    def test_generated_password_is_long_enough_to_pass(self):
+        # A caller asking for 8 would otherwise get an endless redraw: no
+        # 8-character password meets the 10-character minimum.
+        assert len(crypto.generate_password(8)) >= 10
+        assert crypto.check_password(crypto.generate_password(8)).ok
 
 
 class TestNetUtils:

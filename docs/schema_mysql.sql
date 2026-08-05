@@ -188,7 +188,7 @@ CREATE TABLE IF NOT EXISTS `ports` (
 
 CREATE TABLE IF NOT EXISTS `vulnerabilities` (
     `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
-    `scan_host_id` INT UNSIGNED,
+    `scan_host_id` INT UNSIGNED NOT NULL,
     `port_id` INT UNSIGNED,
     `host_id` INT UNSIGNED,
     `vuln_key` VARCHAR(96) NOT NULL,
@@ -307,46 +307,6 @@ CREATE TABLE IF NOT EXISTS `traffic_stats` (
     KEY `ix_traffic_stats_bucket_ts` (`bucket_ts`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Per-second rollups powering the traffic graphs';
 
-CREATE TABLE IF NOT EXISTS `alerts` (
-    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-    `source` VARCHAR(24) NOT NULL DEFAULT 'SNORT',
-    `source_mode` VARCHAR(16) DEFAULT 'REAL',
-    `gid` INT DEFAULT 1,
-    `sid` INT,
-    `rev` INT DEFAULT 1,
-    `signature` VARCHAR(255) NOT NULL,
-    `classification` VARCHAR(128),
-    `priority` INT DEFAULT 3,
-    `severity` VARCHAR(16) DEFAULT 'MEDIUM',
-    `category` VARCHAR(32) DEFAULT 'UNKNOWN',
-    `protocol` VARCHAR(16),
-    `src_ip` VARCHAR(45),
-    `src_port` INT,
-    `dst_ip` VARCHAR(45),
-    `dst_port` INT,
-    `ts` DATETIME NOT NULL,
-    `capture_id` INT UNSIGNED,
-    `host_id` INT UNSIGNED,
-    `threat_id` INT UNSIGNED,
-    `status` VARCHAR(16) DEFAULT 'NEW',
-    `acknowledged_by` INT UNSIGNED,
-    `acknowledged_at` DATETIME,
-    `verdict` VARCHAR(20),
-    `raw` TEXT,
-    PRIMARY KEY (`id`),
-    CONSTRAINT `fk_alerts_capture_id` FOREIGN KEY (`capture_id`) REFERENCES `capture_sessions` (`id`) ON DELETE SET NULL ON UPDATE CASCADE,
-    CONSTRAINT `fk_alerts_host_id` FOREIGN KEY (`host_id`) REFERENCES `hosts` (`id`) ON DELETE SET NULL ON UPDATE CASCADE,
-    CONSTRAINT `fk_alerts_acknowledged_by` FOREIGN KEY (`acknowledged_by`) REFERENCES `users` (`id`) ON DELETE SET NULL ON UPDATE CASCADE,
-    KEY `ix_alerts_ts` (`ts`),
-    KEY `ix_alerts_severity` (`severity`),
-    KEY `ix_alerts_category` (`category`),
-    KEY `ix_alerts_src_ip` (`src_ip`),
-    KEY `ix_alerts_dst_ip` (`dst_ip`),
-    KEY `ix_alerts_status` (`status`),
-    KEY `ix_alerts_sid` (`sid`),
-    KEY `ix_alerts_threat_id` (`threat_id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='IDS alerts from Snort and from built-in heuristic detectors';
-
 CREATE TABLE IF NOT EXISTS `threats` (
     `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
     `threat_key` VARCHAR(128) NOT NULL,
@@ -390,6 +350,47 @@ CREATE TABLE IF NOT EXISTS `threats` (
     KEY `ix_threats_last_seen` (`last_seen`),
     KEY `ix_threats_src_ip` (`src_ip`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Correlated findings -- the output of the correlation engine';
+
+CREATE TABLE IF NOT EXISTS `alerts` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `source` VARCHAR(24) NOT NULL DEFAULT 'SNORT',
+    `source_mode` VARCHAR(16) DEFAULT 'REAL',
+    `gid` INT DEFAULT 1,
+    `sid` INT,
+    `rev` INT DEFAULT 1,
+    `signature` VARCHAR(255) NOT NULL,
+    `classification` VARCHAR(128),
+    `priority` INT DEFAULT 3,
+    `severity` VARCHAR(16) DEFAULT 'MEDIUM',
+    `category` VARCHAR(32) DEFAULT 'UNKNOWN',
+    `protocol` VARCHAR(16),
+    `src_ip` VARCHAR(45),
+    `src_port` INT,
+    `dst_ip` VARCHAR(45),
+    `dst_port` INT,
+    `ts` DATETIME NOT NULL,
+    `capture_id` INT UNSIGNED,
+    `host_id` INT UNSIGNED,
+    `threat_id` INT UNSIGNED,
+    `status` VARCHAR(16) DEFAULT 'NEW',
+    `acknowledged_by` INT UNSIGNED,
+    `acknowledged_at` DATETIME,
+    `verdict` VARCHAR(20),
+    `raw` TEXT,
+    PRIMARY KEY (`id`),
+    CONSTRAINT `fk_alerts_capture_id` FOREIGN KEY (`capture_id`) REFERENCES `capture_sessions` (`id`) ON DELETE SET NULL ON UPDATE CASCADE,
+    CONSTRAINT `fk_alerts_host_id` FOREIGN KEY (`host_id`) REFERENCES `hosts` (`id`) ON DELETE SET NULL ON UPDATE CASCADE,
+    CONSTRAINT `fk_alerts_acknowledged_by` FOREIGN KEY (`acknowledged_by`) REFERENCES `users` (`id`) ON DELETE SET NULL ON UPDATE CASCADE,
+    CONSTRAINT `fk_alerts_threat_id` FOREIGN KEY (`threat_id`) REFERENCES `threats` (`id`) ON DELETE SET NULL ON UPDATE CASCADE,
+    KEY `ix_alerts_ts` (`ts`),
+    KEY `ix_alerts_severity` (`severity`),
+    KEY `ix_alerts_category` (`category`),
+    KEY `ix_alerts_src_ip` (`src_ip`),
+    KEY `ix_alerts_dst_ip` (`dst_ip`),
+    KEY `ix_alerts_status` (`status`),
+    KEY `ix_alerts_sid` (`sid`),
+    KEY `ix_alerts_threat_id` (`threat_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='IDS alerts from Snort and from built-in heuristic detectors';
 
 CREATE TABLE IF NOT EXISTS `threat_evidence` (
     `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,

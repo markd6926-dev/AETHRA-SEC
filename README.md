@@ -84,7 +84,8 @@ snort_mode = auto    ; auto | real | simulated
 | Document | Contents |
 |---|---|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Layering, event bus, threading model, class structure |
-| [`docs/DATABASE.md`](docs/DATABASE.md) | Full normalized schema, keys, indexes, ER overview |
+| [`docs/DATABASE.md`](docs/DATABASE.md) | Full normalized schema, keys, indexes, relationship map |
+| [`docs/ERD.md`](docs/ERD.md) | Entity relationship diagram, per subject area, generated from `schema.py` |
 | [`docs/UI_DESIGN.md`](docs/UI_DESIGN.md) | Screen-by-screen layout, theme tokens, widget catalogue |
 | [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) | Nmap / PyShark / Snort integration strategy |
 | [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) | Phased build plan, milestones, test strategy |

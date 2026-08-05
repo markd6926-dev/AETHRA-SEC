@@ -400,7 +400,9 @@ TABLES: List[Table] = [
         "vulnerabilities",
         [
             C("id", "pk"),
-            C("scan_host_id", "fk"),
+            # Every finding is discovered by a scan against a specific host;
+            # there is no code path that produces one without that context.
+            C("scan_host_id", "fk", null=False),
             C("port_id", "fk"),
             C("host_id", "fk"),
             C("vuln_key", "varchar", 96, null=False),
@@ -539,54 +541,6 @@ TABLES: List[Table] = [
 
     # ----------------------------------------------------------- detection --
     Table(
-        "alerts",
-        [
-            C("id", "bigpk"),
-            C("source", "varchar", 24, null=False, default="SNORT"),
-            C("source_mode", "varchar", 16, default="REAL"),
-            C("gid", "int", default="1"),
-            C("sid", "int"),
-            C("rev", "int", default="1"),
-            C("signature", "varchar", 255, null=False),
-            C("classification", "varchar", 128),
-            C("priority", "int", default="3"),
-            C("severity", "varchar", 16, default="MEDIUM"),
-            C("category", "varchar", 32, default="UNKNOWN"),
-            C("protocol", "varchar", 16),
-            C("src_ip", "ip"),
-            C("src_port", "int"),
-            C("dst_ip", "ip"),
-            C("dst_port", "int"),
-            C("ts", "datetime", null=False),
-            C("capture_id", "fk"),
-            C("host_id", "fk"),
-            C("threat_id", "fk"),
-            C("status", "varchar", 16, default="NEW"),
-            C("acknowledged_by", "fk"),
-            C("acknowledged_at", "datetime"),
-            C("verdict", "varchar", 20),
-            C("raw", "text"),
-        ],
-        foreign_keys=[
-            ForeignKey(["capture_id"], "capture_sessions", on_delete="SET NULL"),
-            ForeignKey(["host_id"], "hosts", on_delete="SET NULL"),
-            ForeignKey(["acknowledged_by"], "users", on_delete="SET NULL"),
-        ],
-        indexes=[
-            Index(["ts"]),
-            Index(["severity"]),
-            Index(["category"]),
-            Index(["src_ip"]),
-            Index(["dst_ip"]),
-            Index(["status"]),
-            Index(["sid"]),
-            Index(["threat_id"]),
-        ],
-        comment="IDS alerts from Snort and from built-in heuristic detectors",
-    ),
-
-    # --------------------------------------------------- threats & fixes --
-    Table(
         "threats",
         [
             C("id", "pk"),
@@ -637,6 +591,58 @@ TABLES: List[Table] = [
         comment="Correlated findings -- the output of the correlation engine",
     ),
 
+    Table(
+        "alerts",
+        [
+            C("id", "bigpk"),
+            C("source", "varchar", 24, null=False, default="SNORT"),
+            C("source_mode", "varchar", 16, default="REAL"),
+            C("gid", "int", default="1"),
+            C("sid", "int"),
+            C("rev", "int", default="1"),
+            C("signature", "varchar", 255, null=False),
+            C("classification", "varchar", 128),
+            C("priority", "int", default="3"),
+            C("severity", "varchar", 16, default="MEDIUM"),
+            C("category", "varchar", 32, default="UNKNOWN"),
+            C("protocol", "varchar", 16),
+            C("src_ip", "ip"),
+            C("src_port", "int"),
+            C("dst_ip", "ip"),
+            C("dst_port", "int"),
+            C("ts", "datetime", null=False),
+            C("capture_id", "fk"),
+            C("host_id", "fk"),
+            C("threat_id", "fk"),
+            C("status", "varchar", 16, default="NEW"),
+            C("acknowledged_by", "fk"),
+            C("acknowledged_at", "datetime"),
+            C("verdict", "varchar", 20),
+            C("raw", "text"),
+        ],
+        foreign_keys=[
+            ForeignKey(["capture_id"], "capture_sessions", on_delete="SET NULL"),
+            ForeignKey(["host_id"], "hosts", on_delete="SET NULL"),
+            ForeignKey(["acknowledged_by"], "users", on_delete="SET NULL"),
+            # Set by the correlation engine after the threat is raised, so the
+            # column is nullable. Resolving a threat must never delete the
+            # alerts that evidenced it.
+            ForeignKey(["threat_id"], "threats", on_delete="SET NULL"),
+        ],
+        indexes=[
+            Index(["ts"]),
+            Index(["severity"]),
+            Index(["category"]),
+            Index(["src_ip"]),
+            Index(["dst_ip"]),
+            Index(["status"]),
+            Index(["sid"]),
+            Index(["threat_id"]),
+        ],
+        comment="IDS alerts from Snort and from built-in heuristic detectors",
+    ),
+
+    # --------------------------------------------------- threats & fixes --
     Table(
         "threat_evidence",
         [
@@ -870,6 +876,283 @@ DROP_ORDER = [t.name for t in reversed(TABLES)]
 
 
 # =========================================================================== #
+# Entity-relationship diagram
+# =========================================================================== #
+#: Tables grouped by the subsystem they serve. A single 27-table ERD is
+#: unreadable, so the generator emits one diagram per domain alongside a
+#: relationship-only overview.
+DOMAINS: Dict[str, List[str]] = {
+    "Identity and access control": [
+        "roles", "permissions", "role_permissions", "users", "user_sessions",
+    ],
+    "Vulnerability assessment": [
+        "hosts", "scans", "scan_hosts", "ports", "vulnerabilities",
+    ],
+    "Traffic monitoring": [
+        "capture_sessions", "packets", "flows", "traffic_stats",
+    ],
+    "Detection and correlation": [
+        "alerts", "threats", "threat_evidence",
+    ],
+    "Mitigation knowledge base": [
+        "mitigations", "threat_mitigations",
+    ],
+    "Records and operations": [
+        "logs", "audit_logs", "reports", "notifications", "detection_feedback",
+    ],
+    "Configuration and telemetry": [
+        "settings", "system_status", "metrics",
+    ],
+}
+
+#: How each foreign key reads in prose, keyed by (table, column).
+#: Anything not listed falls back to a label derived from the column name.
+RELATIONSHIP_LABELS: Dict[tuple, str] = {
+    ("role_permissions", "role_id"): "grants",
+    ("role_permissions", "permission_id"): "granted by",
+    ("users", "role_id"): "assigned to",
+    ("user_sessions", "user_id"): "signs in as",
+    ("scans", "user_id"): "launched by",
+    ("scan_hosts", "scan_id"): "discovered in",
+    ("scan_hosts", "host_id"): "observed as",
+    ("ports", "scan_host_id"): "found on",
+    ("vulnerabilities", "scan_host_id"): "affects",
+    ("vulnerabilities", "port_id"): "exposed via",
+    ("vulnerabilities", "host_id"): "reported against",
+    ("capture_sessions", "user_id"): "started by",
+    ("packets", "capture_id"): "captured in",
+    ("flows", "capture_id"): "aggregated from",
+    ("traffic_stats", "capture_id"): "summarises",
+    ("alerts", "capture_id"): "seen during",
+    ("alerts", "host_id"): "targets",
+    ("alerts", "threat_id"): "correlated into",
+    ("alerts", "acknowledged_by"): "acknowledged by",
+    ("threats", "host_id"): "concerns",
+    ("threats", "scan_id"): "corroborated by",
+    ("threats", "capture_id"): "corroborated by",
+    ("threats", "assigned_to"): "assigned to",
+    ("threat_evidence", "threat_id"): "supports",
+    ("threat_mitigations", "threat_id"): "remediates",
+    ("threat_mitigations", "mitigation_id"): "prescribed by",
+    ("threat_mitigations", "applied_by"): "applied by",
+    ("mitigations", "created_by"): "authored by",
+    ("logs", "user_id"): "attributed to",
+    ("audit_logs", "user_id"): "performed by",
+    ("reports", "user_id"): "generated by",
+    ("notifications", "user_id"): "delivered to",
+    ("detection_feedback", "threat_id"): "judges",
+    ("detection_feedback", "user_id"): "recorded by",
+    ("settings", "updated_by"): "last changed by",
+}
+
+#: Logical type -> the type name Mermaid shows in an entity box.
+_ERD_TYPES = {
+    "pk": "int", "bigpk": "bigint", "fk": "int", "bigfk": "bigint",
+    "uint": "int", "smallint": "int", "tinyint": "int", "bool": "boolean",
+    "varchar": "string", "char": "string", "text": "text",
+    "mediumtext": "text", "ip": "string", "mac": "string",
+    "timestamp": "datetime",
+}
+
+
+def _erd_type(column: Column) -> str:
+    return _ERD_TYPES.get(column.type, column.type)
+
+
+def _relationship_label(table: str, column: str) -> str:
+    label = RELATIONSHIP_LABELS.get((table, column))
+    if label:
+        return label
+    return column[:-3].replace("_", " ") if column.endswith("_id") else column
+
+
+def _cardinality(table: Table, fk: ForeignKey) -> str:
+    """Mermaid cardinality for parent-to-child.
+
+    A NOT NULL foreign key means every child must have a parent (``||--o{``).
+    A nullable one -- typically ``ON DELETE SET NULL``, so that deleting a user
+    never erases the security history they generated -- means the child may
+    stand alone (``||--o|`` on the optional side, rendered ``|o``).
+    """
+    column = next((c for c in table.columns if c.name == fk.columns[0]), None)
+    optional = column is None or column.null
+    return "||--o{" if not optional else "|o--o{"
+
+
+def _entity(table: Table, *, keys_only: bool = False) -> List[str]:
+    """Mermaid entity block for one table."""
+    fk_columns = {c for fk in table.foreign_keys for c in fk.columns}
+    unique_columns = {c for idx in table.indexes if idx.unique
+                      for c in idx.columns if len(idx.columns) == 1}
+
+    lines = [f"    {table.name} {{"]
+    for column in table.columns:
+        marker = ""
+        if column.name in table.primary_key or column.type in ("pk", "bigpk"):
+            marker = "PK"
+        elif column.name in fk_columns:
+            marker = "FK"
+        elif column.name in unique_columns:
+            marker = "UK"
+
+        if keys_only and not marker:
+            continue
+
+        comment = column.comment or _column_note(table.name, column.name)
+        suffix = f' "{comment}"' if comment else ""
+        lines.append(
+            f"        {_erd_type(column)} {column.name}"
+            f"{(' ' + marker) if marker else ''}{suffix}")
+    lines.append("    }")
+    return lines
+
+
+#: Notes worth surfacing on the diagram itself rather than only in prose.
+_COLUMN_NOTES = {
+    ("users", "password_hash"): "bcrypt or scrypt, never plaintext",
+    ("users", "locked_until"): "lockout survives restart",
+    ("hosts", "first_seen"): "never overwritten by a later scan",
+    ("packets", "info"): "metadata only, payloads are never stored",
+    ("alerts", "source"): "SNORT or HEURISTIC",
+    ("alerts", "source_mode"): "REAL or SIMULATED",
+    ("threats", "scan_signal"): "assessment corroborates",
+    ("threats", "traffic_signal"): "monitoring corroborates",
+    ("threats", "ids_signal"): "detection corroborates",
+    ("threats", "confidence"): "derived from signal count",
+    ("threats", "threat_key"): "shared key into mitigations",
+    ("mitigations", "threat_key"): "shared key from threats",
+    ("audit_logs", "action"): "never purged in-app",
+    ("detection_feedback", "verdict"): "the only ground truth for accuracy",
+}
+
+
+def _column_note(table: str, column: str) -> str:
+    return _COLUMN_NOTES.get((table, column), "")
+
+
+def render_erd(domain: Optional[str] = None, *,
+               keys_only: bool = False) -> str:
+    """Render a Mermaid ``erDiagram``.
+
+    ``domain`` limits the diagram to one group from :data:`DOMAINS`; omit it
+    for every table. Relationships that cross the domain boundary are still
+    drawn, so a reader can see where each group connects.
+    """
+    if domain is not None:
+        names = set(DOMAINS[domain])
+    else:
+        names = {t.name for t in TABLES}
+
+    lines = ["erDiagram"]
+
+    relationships: List[str] = []
+    for table in TABLES:
+        for fk in table.foreign_keys:
+            # Include an edge when either end is in scope, so cross-domain
+            # links are visible from both sides.
+            if table.name not in names and fk.ref_table not in names:
+                continue
+            relationships.append(
+                f"    {fk.ref_table} {_cardinality(table, fk)} {table.name} : "
+                f'"{_relationship_label(table.name, fk.columns[0])}"')
+
+    lines.extend(sorted(set(relationships)))
+    lines.append("")
+
+    for table in TABLES:
+        if table.name in names:
+            lines.extend(_entity(table, keys_only=keys_only))
+
+    return "\n".join(lines)
+
+
+def render_erd_document() -> str:
+    """The full ERD document: overview plus one diagram per domain."""
+    out = [
+        "# AETHRA-SEC — Entity Relationship Diagram",
+        "",
+        "> Generated from `aethra/database/schema.py`. Do not edit by hand —",
+        "> regenerate with `python -m aethra.database.schema --erd docs/ERD.md`.",
+        "> Because the diagram and the DDL come from the same definition, they",
+        "> cannot drift apart.",
+        "",
+        f"{len(TABLES)} tables across {len(DOMAINS)} subject areas.",
+        "",
+        "## Reading the notation",
+        "",
+        "```",
+        "  A ||--o{ B     one A has zero or more B, and every B must have an A",
+        "  A |o--o{ B     as above, but B may exist without an A",
+        "                 (a nullable FK, usually ON DELETE SET NULL — deleting",
+        "                  a user must never erase the history they generated)",
+        "",
+        "  PK  primary key      FK  foreign key      UK  unique constraint",
+        "```",
+        "",
+        "## Overview",
+        "",
+        "Keys only. See the per-domain diagrams below for full attributes.",
+        "",
+        "```mermaid",
+        render_erd(keys_only=True),
+        "```",
+        "",
+    ]
+
+    for domain in DOMAINS:
+        out += [
+            f"## {domain}",
+            "",
+            _DOMAIN_NOTES.get(domain, ""),
+            "",
+            "```mermaid",
+            render_erd(domain),
+            "```",
+            "",
+        ]
+
+    return "\n".join(out)
+
+
+_DOMAIN_NOTES = {
+    "Identity and access control":
+        "Roles carry permissions; users hold one role. Sessions are stored "
+        "server-side with an expiry so a lockout or a forced sign-out survives "
+        "an application restart.",
+    "Vulnerability assessment":
+        "`hosts` is the persistent asset register — one row per address ever "
+        "seen, kept when a host goes offline so disappearances are visible. "
+        "Everything under `scans` is per-scan, which is what makes "
+        "\"which ports opened since Tuesday?\" a query rather than a re-scan.",
+    "Traffic monitoring":
+        "`packets` holds metadata only; payloads are never stored, which is a "
+        "deliberate privacy decision for a platform running on shared "
+        "laboratory networks. `traffic_stats` pre-aggregates per second so the "
+        "dashboard graph never has to scan millions of packet rows.",
+    "Detection and correlation":
+        "`alerts` receives output from both Snort and the built-in heuristic "
+        "detectors, distinguished by `source`. `threats` is the correlated "
+        "result — the three signal flags record which subsystems agreed, and "
+        "`confidence` follows from how many did. `threat_evidence` cites each "
+        "contributing signal individually so the UI can show its working.",
+    "Mitigation knowledge base":
+        "`mitigations.threat_key` and `threats.threat_key` are the same "
+        "vocabulary. That shared key is what turns a detection into a "
+        "recommendation with no glue code between them. `threat_mitigations` "
+        "tracks what was actually applied, and by whom.",
+    "Records and operations":
+        "`logs` is purgeable; `audit_logs` is not — an operator able to delete "
+        "the record of their own actions would defeat the point of having one. "
+        "`detection_feedback` holds analyst verdicts, the only ground truth "
+        "behind the precision and recall figures in every report.",
+    "Configuration and telemetry":
+        "Standalone tables with no foreign keys. `system_status` is the time "
+        "series behind the dashboard's health panel; `metrics` stores computed "
+        "performance figures over explicit windows.",
+}
+
+
+# =========================================================================== #
 # Rendering
 # =========================================================================== #
 def render_schema(dialect: str = MYSQL, *, include_header: bool = True) -> str:
@@ -916,10 +1199,27 @@ def column_names(table: str) -> List[str]:
 if __name__ == "__main__":  # pragma: no cover
     import argparse
 
-    parser = argparse.ArgumentParser(description="Render the AETHRA-SEC schema")
+    parser = argparse.ArgumentParser(
+        description="Render the AETHRA-SEC schema or its ERD")
     parser.add_argument("--dialect", choices=[MYSQL, SQLITE], default=MYSQL)
     parser.add_argument("--out", help="write to a file instead of stdout")
+    parser.add_argument("--erd", nargs="?", const="-", metavar="PATH",
+                        help="render the Mermaid ERD document instead of DDL")
+    parser.add_argument("--domain", help="limit --erd to one subject area")
     args = parser.parse_args()
+
+    if args.erd is not None:
+        content = (render_erd(args.domain) if args.domain
+                   else render_erd_document())
+        target = args.out or (None if args.erd == "-" else args.erd)
+        if target:
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write(content if content.endswith("\n") else content + "\n")
+            print(f"Wrote {target}")
+        else:
+            print(content)
+        raise SystemExit(0)
+
     sql = render_schema(args.dialect)
     if args.out:
         with open(args.out, "w", encoding="utf-8") as fh:
