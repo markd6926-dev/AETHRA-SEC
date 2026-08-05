@@ -387,6 +387,88 @@ class TestCrypto:
         assert crypto.check_password(crypto.generate_password(8)).ok
 
 
+class TestCaptureInterfaceNames:
+    """Reported as live traffic showing zero packets while claiming to capture.
+
+    psutil reports the Windows friendly name ("Wi-Fi"); tshark wants the NPF
+    device path. Given the friendly name, tshark matches no interface, never
+    errors and never exits -- so the console showed a healthy green capture on
+    an interface that could not produce a single packet.
+    """
+
+    WINDOWS_TSHARK_D = (
+        r"1. \Device\NPF_{3F2A9C11-4B77-4E2A-9E31-A1B2C3D4E5F6} (Wi-Fi)"
+        "\n"
+        r"2. \Device\NPF_{7D8E1A22-9C33-4F55-8B21-0011AABBCCDD} (Ethernet)"
+        "\n"
+        r"3. \Device\NPF_Loopback (Adapter for loopback traffic capture)"
+        "\n"
+        r"4. \Device\NPF_{FFEE0011-2233-4455-6677-8899AABBCCDD} (Local Area Connection* 12)"
+        "\n"
+    )
+    LINUX_TSHARK_D = "1. eth0\n2. any\n3. lo (Loopback)\n"
+
+    def _fake_tshark(self, monkeypatch, output):
+        import re
+
+        def parsed(tshark_path=""):
+            out = []
+            for line in output.splitlines():
+                match = re.match(r"^\s*\d+\.\s+(\S+)(?:\s+\((.*)\))?\s*$",
+                                 line.rstrip())
+                if match:
+                    out.append({"device": match.group(1),
+                                "friendly": (match.group(2) or "").strip()})
+            return out
+
+        monkeypatch.setattr(netutils, "_tshark_interfaces", parsed)
+
+    def test_windows_friendly_name_resolves_to_the_device_path(self, monkeypatch):
+        self._fake_tshark(monkeypatch, self.WINDOWS_TSHARK_D)
+        assert netutils.resolve_capture_interface("Wi-Fi") == \
+            r"\Device\NPF_{3F2A9C11-4B77-4E2A-9E31-A1B2C3D4E5F6}"
+        assert netutils.resolve_capture_interface("Ethernet") == \
+            r"\Device\NPF_{7D8E1A22-9C33-4F55-8B21-0011AABBCCDD}"
+
+    def test_names_with_spaces_and_punctuation_resolve(self, monkeypatch):
+        # "Local Area Connection* 12" is a real Windows adapter name.
+        self._fake_tshark(monkeypatch, self.WINDOWS_TSHARK_D)
+        assert netutils.resolve_capture_interface("Local Area Connection* 12") == \
+            r"\Device\NPF_{FFEE0011-2233-4455-6677-8899AABBCCDD}"
+
+    def test_a_device_path_resolves_to_itself(self, monkeypatch):
+        self._fake_tshark(monkeypatch, self.WINDOWS_TSHARK_D)
+        device = r"\Device\NPF_{3F2A9C11-4B77-4E2A-9E31-A1B2C3D4E5F6}"
+        assert netutils.resolve_capture_interface(device) == device
+
+    def test_linux_names_are_unchanged(self, monkeypatch):
+        self._fake_tshark(monkeypatch, self.LINUX_TSHARK_D)
+        for name in ("eth0", "any", "lo"):
+            assert netutils.resolve_capture_interface(name) == name
+
+    def test_unknown_interface_is_passed_through_for_the_caller_to_reject(
+            self, monkeypatch):
+        self._fake_tshark(monkeypatch, self.WINDOWS_TSHARK_D)
+        assert netutils.resolve_capture_interface("Bluetooth") == "Bluetooth"
+
+    def test_listed_interfaces_carry_a_device_to_capture_on(self, monkeypatch):
+        self._fake_tshark(monkeypatch, self.WINDOWS_TSHARK_D)
+        listed = netutils.list_interfaces()
+        assert listed, "no interfaces enumerated"
+        for entry in listed:
+            assert "device" in entry, f"{entry['name']} has no capture device"
+        # Every interface tshark offers must be reachable from the list, or it
+        # cannot be selected in the capture view.
+        devices = {e["device"] for e in listed if e["device"]}
+        assert r"\Device\NPF_{3F2A9C11-4B77-4E2A-9E31-A1B2C3D4E5F6}" in devices
+
+    def test_no_interface_is_dropped_when_tshark_is_absent(self, monkeypatch):
+        monkeypatch.setattr(netutils, "_tshark_interfaces", lambda p="": [])
+        listed = netutils.list_interfaces()
+        assert listed, "simulation mode still needs something to bind to"
+        assert all("device" in e for e in listed)
+
+
 class TestNetUtils:
     @pytest.mark.parametrize("target,ok", [
         ("192.168.1.1", True), ("192.168.1.0/24", True),

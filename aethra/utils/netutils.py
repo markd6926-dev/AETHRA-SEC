@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -251,14 +253,20 @@ def hostname_for(ip: str, timeout: float = 0.5) -> str:
         socket.setdefaulttimeout(original)
 
 
-def list_interfaces() -> List[Dict[str, str]]:
+def list_interfaces(tshark_path: str = "") -> List[Dict[str, str]]:
     """Enumerate capture interfaces.
 
-    Uses ``psutil`` when present (cross platform), otherwise falls back to
-    ``tshark -D``. Always returns at least one synthetic entry so the capture
-    view has something to bind to in simulation mode.
+    psutil supplies the addresses and link state; ``tshark -D`` supplies the
+    identifier a capture actually needs. Each entry therefore carries both a
+    ``name`` to show and a ``device`` to capture on, and on Windows those are
+    not the same string. Always returns at least one entry so the capture view
+    has something to bind to in simulation mode.
     """
     interfaces: List[Dict[str, str]] = []
+    from_tshark = _tshark_interfaces(tshark_path)
+    # Friendly name -> device, for the psutil entries below.
+    by_friendly = {e["friendly"]: e["device"] for e in from_tshark if e["friendly"]}
+    by_device = {e["device"]: e["device"] for e in from_tshark}
     try:
         import psutil  # type: ignore
 
@@ -277,6 +285,9 @@ def list_interfaces() -> List[Dict[str, str]]:
             st = stats.get(name)
             interfaces.append({
                 "name": name,
+                # Empty when tshark does not know this interface -- a virtual
+                # or disconnected adapter it cannot capture on.
+                "device": by_friendly.get(name) or by_device.get(name, ""),
                 "ip": ipv4,
                 "mac": normalise_mac(mac),
                 "up": "yes" if (st and st.isup) else "no",
@@ -285,32 +296,88 @@ def list_interfaces() -> List[Dict[str, str]]:
     except Exception:
         pass
 
-    if not interfaces:
-        for name in _tshark_interfaces():
-            interfaces.append({"name": name, "ip": "", "mac": "", "up": "yes", "speed": ""})
+    # Anything tshark can capture on that psutil did not report.
+    known = {i["name"] for i in interfaces} | {i["device"] for i in interfaces if i["device"]}
+    for entry in from_tshark:
+        if entry["device"] in known or (entry["friendly"] and entry["friendly"] in known):
+            continue
+        interfaces.append({
+            "name": entry["friendly"] or entry["device"],
+            "device": entry["device"], "ip": "", "mac": "",
+            "up": "yes", "speed": "",
+        })
 
     if not interfaces:
         interfaces.append({
-            "name": "sim0", "ip": local_ip(), "mac": "",
+            "name": "sim0", "device": "", "ip": local_ip(), "mac": "",
             "up": "yes", "speed": "simulated",
         })
     return interfaces
 
 
-def _tshark_interfaces() -> List[str]:
+def _resolve_tshark(explicit_path: str = "") -> str:
+    """Locate tshark without importing the packet engine (which imports us)."""
+    if explicit_path and os.path.isfile(explicit_path):
+        return explicit_path
+    found = shutil.which("tshark")
+    if found:
+        return found
+    for candidate in (
+        r"C:\Program Files\Wireshark\tshark.exe",
+        r"C:\Program Files (x86)\Wireshark\tshark.exe",
+        "/usr/bin/tshark", "/usr/local/bin/tshark", "/opt/homebrew/bin/tshark",
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return ""
+
+
+def _tshark_interfaces(tshark_path: str = "") -> List[Dict[str, str]]:
+    """Interfaces exactly as tshark names them.
+
+    ``tshark -D`` prints one per line::
+
+        1. \\Device\\NPF_{A1B2-...} (Wi-Fi)      Windows
+        1. eth0                                  Linux
+
+    The leading token is the identifier ``-i`` accepts; the parenthesised part
+    is the friendly name Windows shows everywhere else. Both are needed --
+    psutil reports only the friendly name, and passing that to tshark on
+    Windows matches no interface, so the capture runs and returns nothing.
+    """
+    binary = _resolve_tshark(tshark_path)
+    if not binary:
+        return []
     try:
         proc = subprocess.run(
-            ["tshark", "-D"], capture_output=True, text=True, timeout=8,
+            [binary, "-D"], capture_output=True, text=True, timeout=8,
             creationflags=_no_window_flag(),
         )
-        names = []
+        found: List[Dict[str, str]] = []
         for line in proc.stdout.splitlines():
-            match = re.match(r"^\s*\d+\.\s+([^\s(]+)", line)
+            match = re.match(r"^\s*\d+\.\s+(\S+)(?:\s+\((.*)\))?\s*$", line.rstrip())
             if match:
-                names.append(match.group(1))
-        return names
+                found.append({"device": match.group(1),
+                              "friendly": (match.group(2) or "").strip()})
+        return found
     except Exception:
         return []
+
+
+def resolve_capture_interface(name: str, tshark_path: str = "") -> str:
+    """Map a display name to the identifier tshark expects.
+
+    On Linux the two are the same and this is a no-op. On Windows, "Wi-Fi"
+    has to become ``\\Device\\NPF_{...}`` or the capture silently yields no
+    packets -- tshark neither errors nor exits, it just never matches an
+    interface.
+    """
+    if not name:
+        return name
+    for entry in _tshark_interfaces(tshark_path):
+        if name in (entry["device"], entry["friendly"]) and entry["device"]:
+            return entry["device"]
+    return name
 
 
 def _no_window_flag() -> int:

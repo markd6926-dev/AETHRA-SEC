@@ -268,6 +268,34 @@ class TestCaptureSourceFallback:
         finally:
             engine.cfg.security.allow_simulated_mode = True
 
+    def test_unknown_interface_fails_loudly_instead_of_capturing_silence(
+            self, monkeypatch, config):
+        """tshark accepts a name it does not have, then captures nothing.
+
+        It does not error and does not exit, so the only visible result is a
+        healthy-looking capture stuck at zero packets. Rejecting the name up
+        front turns that into something the operator can act on -- and lets
+        the engine fall back to simulation rather than sitting mute.
+        """
+        from aethra.engines.packet import pyshark_adapter as adapter
+
+        monkeypatch.setattr(adapter, "PYSHARK_AVAILABLE", True)
+        monkeypatch.setattr(adapter, "find_tshark", lambda p="": "/usr/bin/tshark")
+        monkeypatch.setattr(adapter, "can_capture", lambda: True)
+        monkeypatch.setattr(
+            adapter, "_tshark_interfaces",
+            lambda p="": [{"device": r"\Device\NPF_{AAAA}", "friendly": "Wi-Fi"}])
+        monkeypatch.setattr(adapter, "resolve_capture_interface",
+                            lambda name, path="": name)
+
+        source = adapter.PySharkSource(config)
+        with pytest.raises(CaptureError) as excinfo:
+            source.open("Bluetooth", "")
+
+        message = excinfo.value.user_message()
+        assert "Bluetooth" in message
+        assert "Wi-Fi" in message, "the operator is not told what is available"
+
     def test_start_failure_is_not_reported_as_already_running(self, platform, admin):
         """The message that sent operators chasing a capture that was not there.
 

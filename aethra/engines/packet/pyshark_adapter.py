@@ -32,7 +32,13 @@ from typing import Any, Dict, Iterator, List, Optional
 from ...core.config import AppConfig, get_config
 from ...core.constants import SourceMode
 from ...core.exceptions import CaptureError, PrivilegeError, ToolUnavailable
-from ...utils.netutils import default_interface, local_ip, normalise_mac
+from ...utils.netutils import (
+    _tshark_interfaces,
+    default_interface,
+    local_ip,
+    normalise_mac,
+    resolve_capture_interface,
+)
 
 log = logging.getLogger(__name__)
 
@@ -102,6 +108,9 @@ class BasePacketSource(ABC):
     def __init__(self, cfg: Optional[AppConfig] = None):
         self.cfg = cfg or get_config()
         self.interface = ""
+        #: What the capture backend is given for :attr:`interface`. Equal to it
+        #: everywhere except Windows, where tshark needs the NPF device path.
+        self.capture_device = ""
         self.bpf_filter = ""
         self._stop = threading.Event()
         self.packets_seen = 0
@@ -180,6 +189,29 @@ class PySharkSource(BasePacketSource):
     def open(self, interface: str = "", bpf_filter: str = "") -> None:
         self.interface = interface or self.cfg.integrations.capture_interface \
             or default_interface()
+        # Kept apart deliberately: `interface` is what the operator chose and
+        # what every label, log line and database row shows; `capture_device`
+        # is what tshark is given. They differ on Windows.
+        self.capture_device = resolve_capture_interface(
+            self.interface, self.cfg.integrations.tshark_path)
+        if self.capture_device != self.interface:
+            log.debug("Capturing on %s (%s)", self.capture_device, self.interface)
+
+        # Fail loudly on an interface tshark does not have. Left alone, tshark
+        # accepts the name, captures nothing and never exits -- which the
+        # console can only render as a working capture on a silent network.
+        known = _tshark_interfaces(self.cfg.integrations.tshark_path)
+        if known and not any(self.capture_device in (e["device"], e["friendly"])
+                             for e in known):
+            offered = ", ".join(sorted(
+                {e["friendly"] or e["device"] for e in known})[:8])
+            raise CaptureError(
+                f"tshark cannot capture on '{self.interface}'",
+                detail=f"Interfaces tshark offers: {offered}",
+                hint="On Windows this usually means Npcap is not installed, "
+                     "or the adapter is disconnected. Pick another interface "
+                     "or reinstall Wireshark with Npcap.")
+
         self.bpf_filter = bpf_filter or self.cfg.integrations.capture_bpf
         self._stop.clear()
 
@@ -195,8 +227,12 @@ class PySharkSource(BasePacketSource):
             # PyShark spawns tshark; each capture object owns its own asyncio
             # event loop, which is why the capture runs on its own thread.
             _ensure_event_loop()
+            # "Wi-Fi" is what Windows and psutil call it; tshark wants
+            # \Device\NPF_{...}. Passing the friendly name matches nothing,
+            # and tshark reports no error for that -- it captures silently
+            # forever, which reads as a working capture on a quiet network.
             self._capture = _pyshark.LiveCapture(
-                interface=self.interface,
+                interface=self.capture_device,
                 bpf_filter=self.bpf_filter or None,
                 tshark_path=self.binary,
                 use_json=False,

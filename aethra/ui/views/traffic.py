@@ -37,6 +37,10 @@ class TrafficView(BaseView):
     subtitle = "Real-time packet capture, flow tracking and protocol analysis"
     auto_refresh = 4.0
 
+    #: How long a live capture may deliver nothing before the view says so.
+    #: Long enough that a genuinely idle segment is not accused prematurely.
+    SILENT_CAPTURE_SECONDS = 20.0
+
     def build(self) -> None:
         self._paused = False
         self._live_rows = 0
@@ -295,6 +299,17 @@ class TrafficView(BaseView):
             colour = palette.success
             if stats.get("simulated"):
                 text += "  ·  SIMULATED"
+                colour = palette.medium
+            elif (not stats.get("packets")
+                  and stats.get("uptime", 0) > self.SILENT_CAPTURE_SECONDS
+                  and not self._paused):
+                # A live capture delivering nothing looks exactly like a quiet
+                # network, and the operator has no way to tell which they are
+                # looking at. After this long on a real segment, silence is
+                # the more likely reading.
+                text = (f"No packets on {stats.get('interface', '?')} after "
+                        f"{stats.get('uptime', 0):.0f}s  ·  check Npcap is "
+                        f"installed and the adapter is connected")
                 colour = palette.medium
             if self._paused:
                 text += "  ·  display paused"

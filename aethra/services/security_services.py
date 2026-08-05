@@ -226,6 +226,7 @@ class MonitorService(_GuardedService):
             "state": str(self.engine.state),
             "last_error": self.engine.last_error,
             "paused": self.engine.state.value == "PAUSED",
+            "uptime": self.engine.uptime,
             "interface": self.engine.interface,
             "filter": self.engine.bpf_filter,
             "simulated": self.engine.is_simulated,
@@ -273,9 +274,10 @@ class MonitorService(_GuardedService):
     def clear_buffer(self) -> None:
         self.engine.clear_buffer()
 
-    @staticmethod
-    def interfaces() -> List[Dict[str, str]]:
-        return list_interfaces()
+    def interfaces(self) -> List[Dict[str, str]]:
+        # The configured tshark is asked what it can capture on, so the names
+        # offered are names a capture can actually bind to.
+        return list_interfaces(self.cfg.integrations.tshark_path)
 
     @staticmethod
     def filter_presets() -> Dict[str, str]:
