@@ -7,6 +7,7 @@ rem  AETHRA-SEC launcher for Windows.
 rem
 rem    run.bat            start the console (sets everything up on first run)
 rem    run.bat check      environment diagnostic, no GUI
+rem    run.bat capture-test   ask tshark directly why no packets arrive
 rem    run.bat seed       regenerate the demo dataset
 rem    run.bat reset      drop the database and rebuild it with demo data
 rem    run.bat install    reinstall dependencies
@@ -89,7 +90,7 @@ rem     itself, so the only cure is reinstalling Python with tcl/tk enabled.
 rem     Checked before the dependency install so the user is not made to sit
 rem     through a download that cannot help them.
 rem ---------------------------------------------------------------------- rem
-if /i not "%ACTION%"=="check" (
+if /i not "%ACTION%"=="check" if /i not "%ACTION%"=="capture-test" (
     %PYEXE% -c "import tkinter" >nul 2>&1
     if errorlevel 1 (
         echo  [X] This Python has no Tkinter, so the interface cannot start.
@@ -178,6 +179,14 @@ if /i "%ACTION%"=="check" (
     goto done
 )
 
+if /i "%ACTION%"=="capture-test" (
+    rem Second argument is an optional interface name.
+    %PYEXE% main.py --capture-test %2
+    echo.
+    pause
+    goto done
+)
+
 if /i "%ACTION%"=="test" (
     %PYEXE% -m pip install pytest --quiet --disable-pip-version-check >nul 2>&1
     %PYEXE% -m pytest tests\ -q
@@ -232,6 +241,7 @@ echo  AETHRA-SEC launcher
 echo.
 echo    run.bat            start the console
 echo    run.bat check      environment diagnostic, no GUI
+echo    run.bat capture-test [iface]   ask tshark why no packets arrive
 echo    run.bat seed       regenerate the demo dataset
 echo    run.bat reset      drop the database and rebuild with demo data
 echo    run.bat install    reinstall dependencies

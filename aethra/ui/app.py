@@ -122,6 +122,9 @@ Usage: python main.py [options]
   --help            show this message
   --config PATH     use an alternative settings file
   --check           verify the environment and exit without opening the UI
+  --capture-test [IFACE]
+                    run tshark directly on an interface and report what it
+                    does. Use when live traffic shows no packets.
 
 Set up the database first:
   python -m aethra.database.bootstrap --seed
@@ -139,7 +142,53 @@ Set up the database first:
     if "--check" in argv:
         return _environment_check(cfg)
 
+    if "--capture-test" in argv:
+        index = argv.index("--capture-test")
+        wanted = ""
+        if index + 1 < len(argv) and not argv[index + 1].startswith("-"):
+            wanted = argv[index + 1]
+        return _capture_test(cfg, wanted)
+
     return AethraApp(cfg).run()
+
+
+def _capture_test(cfg: AppConfig, interface: str = "") -> int:
+    """Ask tshark directly whether it can capture here.
+
+    A capture that yields nothing looks the same whether the fault is ours,
+    PyShark's, Npcap's or the wireless driver's. This takes every one of our
+    layers out of the path so the answer is attributable.
+    """
+    from ..engines.packet.pyshark_adapter import capture_selftest
+
+    print(f"{APP_NAME} {APP_VERSION} — capture self-test\n")
+    print("  Running tshark directly for a few seconds. Generate some network")
+    print("  traffic now (load a web page) so there is something to capture.\n")
+
+    report = capture_selftest(interface, cfg.integrations.tshark_path)
+
+    print(f"  tshark path      : {report['tshark'] or 'not found'}")
+    if report["version"]:
+        print(f"  tshark version   : {report['version']}")
+    if report["interfaces"]:
+        print(f"  interfaces       : {', '.join(report['interfaces'][:10])}")
+    if report["interface"]:
+        print(f"  chosen interface : {report['interface']}")
+    if report["device"] and report["device"] != report["interface"]:
+        print(f"  capture device   : {report['device']}")
+    if report["returncode"] is not None:
+        print(f"  tshark exit code : {report['returncode']}")
+        print(f"  packets captured : {report['packets']}")
+    if report["stderr"]:
+        print("\n  tshark said:")
+        for line in report["stderr"].splitlines():
+            print(f"    {line}")
+
+    ok = report["verdict"] == "capture works"
+    print(f"\n  {'[ ok ]' if ok else '[WARN]'} {report['verdict']}")
+    if report["hint"]:
+        print(f"         {report['hint']}")
+    return 0 if ok else 1
 
 
 def _environment_check(cfg: AppConfig) -> int:

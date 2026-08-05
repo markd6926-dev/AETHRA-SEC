@@ -268,6 +268,54 @@ class TestCaptureSourceFallback:
         finally:
             engine.cfg.security.allow_simulated_mode = True
 
+    def test_capture_is_built_on_the_thread_that_reads_it(self, monkeypatch, config):
+        """PyShark binds to the event loop of whichever thread builds it.
+
+        On Windows that loop is a ProactorEventLoop whose IOCP belongs to that
+        thread. Building the capture in open() -- which runs on the caller's
+        thread -- and iterating it on the capture reader thread does not raise;
+        it simply never yields a packet. Zero packets, no error, indefinitely,
+        which the console can only show as a healthy capture on a silent
+        network. The two must happen on one thread.
+        """
+        from aethra.engines.packet import pyshark_adapter as adapter
+
+        built_on, read_on = [], []
+
+        class FakeCapture:
+            def sniff_continuously(self):
+                read_on.append(threading.current_thread().name)
+                return iter(())
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(adapter, "PYSHARK_AVAILABLE", True)
+        monkeypatch.setattr(adapter, "find_tshark", lambda p="": "/usr/bin/tshark")
+        monkeypatch.setattr(adapter, "can_capture", lambda: True)
+        monkeypatch.setattr(adapter, "_tshark_interfaces", lambda p="": [])
+        monkeypatch.setattr(adapter, "resolve_capture_interface",
+                            lambda name, path="": name)
+
+        source = adapter.PySharkSource(config)
+        monkeypatch.setattr(source, "_build_capture", lambda: (
+            built_on.append(threading.current_thread().name) or FakeCapture()))
+
+        source.open("eth0", "")
+        assert not built_on, "the capture was built during open(), on the wrong thread"
+
+        def reader():
+            list(source.packets())
+
+        thread = threading.Thread(target=reader, name="aethra-capture-reader")
+        thread.start()
+        thread.join(timeout=5)
+
+        assert built_on and read_on, "the capture was never built or read"
+        assert built_on[0] == read_on[0] == "aethra-capture-reader", (
+            f"built on {built_on[0]!r} but read on {read_on[0]!r} -- PyShark's "
+            f"event loop would belong to the wrong thread")
+
     def test_unknown_interface_fails_loudly_instead_of_capturing_silence(
             self, monkeypatch, config):
         """tshark accepts a name it does not have, then captures nothing.
