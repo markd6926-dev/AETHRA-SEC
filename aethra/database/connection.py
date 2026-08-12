@@ -68,6 +68,18 @@ class Database:
         self._pool = None
         self._lock = threading.RLock()
         self._sqlite_write_lock = threading.RLock()
+        #: Every connection handed out, so maintenance can close all of them.
+        #: ``threading.local`` cannot be enumerated, and a restore that closes
+        #: only the caller's connection leaves the service threads writing into
+        #: the file it is replacing.
+        self._connections: Dict[int, Any] = {}
+        self._conn_lock = threading.RLock()
+        #: Bumped whenever every connection is invalidated. A thread cannot
+        #: clear another thread's local, so each one compares the generation it
+        #: connected under and reconnects when it has moved on.
+        self._generation = 0
+        self._maintenance = threading.Condition(threading.RLock())
+        self._maintenance_owner: Optional[int] = None
         self.connected = False
         self.last_error = ""
         self.fallback_reason = ""
@@ -152,10 +164,53 @@ class Database:
         directory = os.path.dirname(path)
         if directory:
             os.makedirs(directory, exist_ok=True)
+        self._probe_sqlite(path)
+
+    def _probe_sqlite(self, path: str) -> None:
+        """Open the store once so a damaged file fails with an explanation.
+
+        Without this the first thing to touch the database is a schema
+        statement, and the operator gets a raw ``sqlite3.DatabaseError`` from
+        somewhere deep in the call stack with nothing to act on.
+        """
+        if not os.path.exists(path):
+            return                    # a new store; SQLite will create it
+        # Noted before the probe runs: closing the connection checkpoints and
+        # removes the log, so by the time a failure is handled it has gone.
+        leftovers = [path + s for s in ("-wal", "-shm") if os.path.exists(path + s)]
+        try:
+            probe = sqlite3.connect(path, timeout=10.0)
+            try:
+                probe.execute("PRAGMA quick_check").fetchone()
+            finally:
+                probe.close()
+            return
+        except sqlite3.DatabaseError as exc:
+            hint = ("Restore one of the copies in the backups directory, or move "
+                    f"{os.path.basename(path)} aside and let AETHRA-SEC build a "
+                    "new store.")
+            if leftovers:
+                # The classic cause: the main file was replaced while these
+                # still described the old one.
+                hint = (f"A write-ahead log is present ({', '.join(os.path.basename(f) for f in leftovers)}) "
+                        f"and does not match {os.path.basename(path)}. It may hold "
+                        "committed data, so move it aside rather than deleting it, "
+                        "then start again. " + hint)
+            raise ConnectionFailed(
+                "The SQLite database could not be opened",
+                detail=f"{exc} ({path})",
+                hint=hint) from exc
 
     # -------------------------------------------------------- connections --
     def _connection(self):
+        self._await_maintenance()
         conn = getattr(self._local, "conn", None)
+        if conn is not None and getattr(self._local, "generation", -1) != self._generation:
+            # Someone replaced the database file underneath us. The handle has
+            # already been closed by close_all(); drop it and reconnect so we
+            # read the new file rather than a stale page cache.
+            self._local.conn = None
+            conn = None
         if conn is not None:
             if self.dialect == MYSQL:
                 try:
@@ -187,6 +242,9 @@ class Database:
             conn.execute("PRAGMA synchronous = NORMAL")
             conn.execute("PRAGMA busy_timeout = 15000")
         self._local.conn = conn
+        self._local.generation = self._generation
+        with self._conn_lock:
+            self._connections[threading.get_ident()] = conn
         return conn
 
     def close_thread_connection(self) -> None:
@@ -197,10 +255,116 @@ class Database:
             except Exception:
                 pass
             self._local.conn = None
+        with self._conn_lock:
+            self._connections.pop(threading.get_ident(), None)
+
+    def close_all(self) -> int:
+        """Close every thread's connection, not just the caller's.
+
+        Returns the number closed. Threads other than this one cannot have
+        their thread-local cleared from here, so the generation counter is
+        bumped instead: each thread notices on its next acquisition and
+        reconnects.
+        """
+        with self._conn_lock:
+            connections = list(self._connections.items())
+            self._connections.clear()
+            self._generation += 1
+        for _, conn in connections:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._local.conn = None
+        return len(connections)
 
     def close(self) -> None:
         self.close_thread_connection()
         self.connected = False
+
+    # ---------------------------------------------------------- maintenance --
+    def _await_maintenance(self) -> None:
+        """Block while a restore is swapping the database file out."""
+        ident = threading.get_ident()
+        with self._maintenance:
+            while self._maintenance_owner is not None and self._maintenance_owner != ident:
+                if not self._maintenance.wait(timeout=30.0):
+                    raise DatabaseError(
+                        "Timed out waiting for database maintenance to finish",
+                        hint="A backup restore is taking longer than expected.")
+
+    @contextmanager
+    def maintenance(self):
+        """Hold the database still so its file can be replaced safely.
+
+        Inside the block no other thread can open or use a connection: existing
+        ones are closed and new acquisitions wait. Without this a restore
+        overwrites the file while the service threads are still writing to it,
+        which is one of the ways a SQLite store ends up malformed.
+        """
+        ident = threading.get_ident()
+        with self._maintenance:
+            while self._maintenance_owner is not None and self._maintenance_owner != ident:
+                self._maintenance.wait(timeout=30.0)
+            reentrant = self._maintenance_owner == ident
+            self._maintenance_owner = ident
+        if reentrant:
+            yield self
+            return
+        try:
+            # The write lock drains statements already in flight; closing after
+            # taking it means nothing is mid-transaction when the file moves.
+            with self._sqlite_write_lock:
+                self.close_all()
+                yield self
+        finally:
+            with self._maintenance:
+                self._maintenance_owner = None
+                self._maintenance.notify_all()
+
+    def checkpoint(self) -> None:
+        """Fold the write-ahead log back into the main database file.
+
+        A WAL database is three files. Copying only the main one leaves the
+        other two describing pages that no longer exist, so a backup taken
+        without checkpointing can restore into a malformed store.
+        """
+        if self.dialect != SQLITE:
+            return
+        try:
+            conn = self._connection()
+            with self._sqlite_write_lock:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.commit()
+        except Exception as exc:
+            log.debug("WAL checkpoint failed: %s", exc)
+
+    def integrity_check(self, path: Optional[str] = None) -> str:
+        """Return ``ok`` or SQLite's description of what is wrong.
+
+        Used to check a backup file before it is allowed to replace live data,
+        and to check the result afterwards.
+        """
+        if self.dialect != SQLITE and path is None:
+            return "ok"
+        target = path or self.cfg.database.sqlite_path
+        if not os.path.isfile(target):
+            # Connecting would create an empty file and then pronounce it
+            # healthy, which is the wrong answer to "is this backup usable?".
+            return f"no such file: {target}"
+        conn = None
+        try:
+            conn = sqlite3.connect(target, timeout=10.0)
+            row = conn.execute("PRAGMA integrity_check").fetchone()
+            return str(row[0]) if row else "unknown"
+        except Exception as exc:
+            return str(exc)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     # ------------------------------------------------------- translation --
     def translate(self, sql: str) -> str:
@@ -465,7 +629,11 @@ class Database:
 
     def vacuum(self) -> None:
         if self.dialect == SQLITE:
+            # VACUUM rewrites the whole file; fold the WAL in first and again
+            # afterwards so no sidecar is left describing the old page layout.
+            self.checkpoint()
             self.execute("VACUUM")
+            self.checkpoint()
         else:
             for table in schema_mod.TABLES:
                 try:
@@ -509,5 +677,6 @@ def set_database(db: Database) -> Database:
 def reset_database() -> None:
     global _db
     if _db is not None:
-        _db.close()
+        _db.close_all()
+        _db.connected = False
     _db = None

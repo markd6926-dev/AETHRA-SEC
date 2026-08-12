@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import sqlite3
+import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -11,6 +14,7 @@ from aethra.core.constants import Permission, Role, Severity, ThreatStatus, Verd
 from aethra.core.exceptions import (
     AccountDisabled,
     AccountLocked,
+    AethraError,
     InvalidCredentials,
     PermissionDenied,
     ValidationError,
@@ -505,6 +509,135 @@ class TestBackup:
     def test_delete_outside_backup_directory_is_refused(self, platform, admin):
         with pytest.raises(ValidationError):
             platform.backups.delete_backup("/etc/passwd")
+
+
+class TestRestoreDoesNotCorruptTheDatabase:
+    """A SQLite store in WAL mode is three files on disk.
+
+    Restoring used to overwrite only the main one while the service threads
+    still held connections, which left the previous ``-wal`` and ``-shm`` in
+    place. The next connection then either replayed the old log over the
+    restored file -- silently undoing the restore -- or failed outright with
+    "database disk image is malformed".
+    """
+
+    @staticmethod
+    def _sidecars(cfg):
+        base = cfg.database.sqlite_path
+        return [p for p in (base + "-wal", base + "-shm", base + "-journal")
+                if os.path.exists(p)]
+
+    def test_the_swap_leaves_no_stale_wal_behind(self, platform, admin, config):
+        """The swap itself must clear the sidecars.
+
+        ``restore`` writes a log entry once it is done, which legitimately
+        creates a fresh WAL again -- so the invariant is checked against the
+        file swap rather than the whole call.
+        """
+        backup = platform.backups.backup()
+        # A live connection on another thread keeps the WAL on disk, which is
+        # exactly the state the app is in when an operator clicks Restore.
+        holder = sqlite3.connect(config.database.sqlite_path)
+        holder.execute("PRAGMA journal_mode = WAL")
+        holder.execute("CREATE TABLE scratch (v TEXT)")
+        holder.execute("INSERT INTO scratch VALUES ('x')")
+        holder.commit()
+        try:
+            assert self._sidecars(config) != []      # the state that used to corrupt
+            platform.backups._restore_sqlite(Path(backup["path"]))
+            assert self._sidecars(config) == []
+        finally:
+            holder.close()
+
+    def test_a_second_backup_never_overwrites_the_first(self, platform, admin):
+        """Two backups inside one second used to collide on the timestamp."""
+        first = platform.backups.backup()
+        second = platform.backups.backup()
+        assert first["path"] != second["path"]
+        assert os.path.isfile(first["path"]) and os.path.isfile(second["path"])
+
+    def test_restored_database_is_readable_and_intact(self, platform, admin, config):
+        backup = platform.backups.backup()
+        holder = sqlite3.connect(config.database.sqlite_path)
+        holder.execute("PRAGMA journal_mode = WAL")
+        holder.execute("CREATE TABLE scratch (v TEXT)")
+        holder.commit()
+        try:
+            platform.backups.restore(backup["path"])
+        finally:
+            holder.close()
+        assert platform.repos.db.integrity_check() == "ok"
+        # The point of a restore: the platform keeps working afterwards.
+        assert platform.repos.db.ping()
+        assert platform.repos.users.by_username("admin") is not None
+
+    def test_restore_actually_replaces_the_data(self, platform, admin, config):
+        """The stale WAL used to replay over the restored file, reverting it."""
+        backup = platform.backups.backup()
+        platform.repos.logs.write(level="INFO", category="SYSTEM",
+                                  source="test", message="written after backup")
+        holder = sqlite3.connect(config.database.sqlite_path)
+        holder.execute("PRAGMA journal_mode = WAL")
+        holder.execute("SELECT COUNT(*) FROM logs").fetchone()
+        try:
+            platform.backups.restore(backup["path"])
+        finally:
+            holder.close()
+        after = platform.repos.logs.search(text="written after backup")
+        assert after == [] or all("written after backup" not in e.message for e in after)
+
+    def test_a_corrupt_backup_is_refused_before_live_data_is_touched(
+            self, platform, admin, config, tmp_path):
+        junk = tmp_path / "backups" / "aethra_backup_junk.sqlite3"
+        junk.parent.mkdir(parents=True, exist_ok=True)
+        junk.write_bytes(b"this is not a database" * 100)
+        with pytest.raises((ValidationError, AethraError)):
+            platform.backups.restore(str(junk))
+        # The live database must be exactly as it was.
+        assert platform.repos.db.integrity_check() == "ok"
+        assert platform.repos.db.ping()
+        assert platform.repos.users.by_username("admin") is not None
+
+    def test_backup_verifies_what_it_wrote(self, platform, admin):
+        result = platform.backups.backup()
+        assert platform.repos.db.integrity_check(result["path"]) == "ok"
+
+    def test_close_all_closes_other_threads_connections(self, db):
+        opened = []
+
+        def worker():
+            db.query("SELECT 1 AS ok")
+            opened.append(threading.get_ident())
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        # Four worker connections plus whatever this thread opened.
+        assert db.close_all() >= 4
+        # Everything still works: each thread reconnects on next use.
+        assert db.ping()
+
+    def test_maintenance_blocks_other_threads_from_reconnecting(self, db):
+        db.query("SELECT 1 AS ok")
+        entered = threading.Event()
+        got_connection = threading.Event()
+
+        def worker():
+            entered.wait(timeout=5)
+            db.query("SELECT 1 AS ok")
+            got_connection.set()
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        with db.maintenance():
+            entered.set()
+            # The worker must not be able to open the file while it is moving.
+            assert not got_connection.wait(timeout=0.75)
+        thread.join(timeout=5)
+        assert got_connection.is_set()
 
 
 class TestHealth:

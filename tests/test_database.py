@@ -353,6 +353,55 @@ class TestEntityRelationshipDiagram:
 # --------------------------------------------------------------------------- #
 # Connection
 # --------------------------------------------------------------------------- #
+class TestDamagedStoreIsReportedClearly:
+    """Opening a damaged file must explain itself rather than raise from deep
+    inside a schema statement, which is all the operator used to see."""
+
+    @staticmethod
+    def _config(tmp_path, contents: bytes, *, wal: bool = False):
+        from aethra.core.config import AppConfig
+
+        path = tmp_path / "aethra.sqlite3"
+        path.write_bytes(contents)
+        if wal:
+            (tmp_path / "aethra.sqlite3-wal").write_bytes(b"stale log")
+        cfg = AppConfig()
+        cfg.database.driver = "sqlite"
+        cfg.database.sqlite_path = str(path)
+        return cfg
+
+    def test_unreadable_file_raises_connection_failed(self, tmp_path):
+        from aethra.core.exceptions import ConnectionFailed
+        from aethra.database.connection import Database
+
+        cfg = self._config(tmp_path, b"this is not a database" * 100)
+        with pytest.raises(ConnectionFailed) as err:
+            Database(cfg).connect()
+        assert "could not be opened" in err.value.message
+        assert err.value.hint
+
+    def test_a_leftover_wal_is_named_in_the_hint(self, tmp_path):
+        from aethra.core.exceptions import ConnectionFailed
+        from aethra.database.connection import Database
+
+        cfg = self._config(tmp_path, b"this is not a database" * 100, wal=True)
+        with pytest.raises(ConnectionFailed) as err:
+            Database(cfg).connect()
+        assert "aethra.sqlite3-wal" in err.value.hint
+        # Never advise deleting it: a valid log can hold committed data.
+        assert "move it aside" in err.value.hint
+
+    def test_a_healthy_store_opens_normally(self, tmp_path):
+        from aethra.database.connection import Database
+
+        cfg = self._config(tmp_path, b"")
+        cfg.database.sqlite_path = str(tmp_path / "fresh.sqlite3")
+        db = Database(cfg)
+        assert db.connect() == "sqlite"
+        assert db.ping()
+        db.close_all()
+
+
 class TestDatabase:
     def test_connects_and_pings(self, db):
         assert db.connected

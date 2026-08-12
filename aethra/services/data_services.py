@@ -23,6 +23,35 @@ from .security_services import _GuardedService
 
 log = logging.getLogger(__name__)
 
+#: The files SQLite keeps alongside a database in WAL mode. They describe the
+#: main file byte-for-byte, so they are meaningless -- and actively dangerous --
+#: once it has been replaced.
+SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
+
+
+def _clear_sqlite_sidecars(database: Path) -> None:
+    """Delete the WAL and shared-memory files belonging to ``database``."""
+    for suffix in SQLITE_SIDECARS:
+        Path(str(database) + suffix).unlink(missing_ok=True)
+
+
+def _unique_backup_path(directory: Path, stamp: str, suffix: str) -> Path:
+    """Return a backup path that does not already exist.
+
+    The timestamp only resolves to the second, so two backups taken in the same
+    second used to land on the same name and the second silently destroyed the
+    first. That is bad enough on its own, but it also made restore unsafe: the
+    safety copy it takes first would overwrite the very file being restored,
+    and the operator got their current database handed back to them instead of
+    the one they picked.
+    """
+    candidate = directory / f"aethra_backup_{stamp}{suffix}"
+    counter = 2
+    while candidate.exists():
+        candidate = directory / f"aethra_backup_{stamp}-{counter}{suffix}"
+        counter += 1
+    return candidate
+
 
 class LogService(_GuardedService):
     """Search, filter and export the application log and the audit trail."""
@@ -195,13 +224,12 @@ class BackupService(_GuardedService):
         self._guard(Permission.SYSTEM_MAINTAIN)
         backups = Path(self.cfg.paths.backups_dir)
         backups.mkdir(parents=True, exist_ok=True)
-        stamp = timestamp_slug()
+        suffix = ".sqlite3" if self.repos.db.dialect == "sqlite" else ".sql"
+        target = _unique_backup_path(backups, timestamp_slug(), suffix)
 
         if self.repos.db.dialect == "sqlite":
-            target = backups / f"aethra_backup_{stamp}.sqlite3"
             self._backup_sqlite(target)
         else:
-            target = backups / f"aethra_backup_{stamp}.sql"
             self._backup_mysql(target)
 
         size = target.stat().st_size if target.exists() else 0
@@ -224,14 +252,39 @@ class BackupService(_GuardedService):
         if not os.path.exists(source_path):
             raise AethraError("The SQLite database file does not exist",
                               detail=source_path)
-        source = sqlite3.connect(source_path)
-        destination = sqlite3.connect(str(target))
+
+        # Fold the write-ahead log into the main file first. The online backup
+        # API reads committed WAL content correctly, but checkpointing keeps the
+        # backup a single self-contained file with nothing left in a sidecar.
+        try:
+            self.repos.db.checkpoint()
+        except Exception as exc:                    # never block a backup on this
+            log.debug("Pre-backup checkpoint failed: %s", exc)
+
+        source = sqlite3.connect(source_path, timeout=20.0)
+        destination = sqlite3.connect(str(target), timeout=20.0)
         try:
             with destination:
                 source.backup(destination)
+        except Exception as exc:
+            raise AethraError("The database backup could not be written",
+                              detail=str(exc)) from exc
         finally:
             source.close()
             destination.close()
+
+        # A backup nobody can restore is worse than no backup, because it is
+        # only discovered at the point it is needed.
+        verdict = self.repos.db.integrity_check(str(target))
+        if verdict != "ok":
+            try:
+                target.unlink()
+            except OSError:
+                pass
+            raise AethraError(
+                "The database backup failed its integrity check and was discarded",
+                detail=verdict,
+                hint="Run Optimise database, then take the backup again.")
 
     def _backup_mysql(self, target: Path) -> None:
         dump = shutil.which("mysqldump")
@@ -267,10 +320,24 @@ class BackupService(_GuardedService):
         # Restoring replaces live data, so the current state is preserved first.
         safety = self.backup(note="pre-restore safety copy")
 
-        if self.repos.db.dialect == "sqlite":
-            self._restore_sqlite(source)
-        else:
-            self._restore_mysql(source)
+        try:
+            if self.repos.db.dialect == "sqlite":
+                self._restore_sqlite(source)
+            else:
+                self._restore_mysql(source)
+        except Exception as exc:
+            # Put the operator back where they started rather than leaving them
+            # with a database that is neither the old one nor the new one.
+            recovered = self._rollback_sqlite(Path(safety["path"]))
+            self.repos.logs.write(
+                level="ERROR", category="DATABASE", source="backup_service",
+                user_id=self._user_id,
+                message=f"Database restore from {source.name} failed: {exc}"
+                        + (" -- rolled back to the safety copy" if recovered else ""))
+            if recovered and isinstance(exc, AethraError):
+                exc.hint = (f"The database was rolled back to {Path(safety['path']).name}, "
+                            "so no data was lost.")
+            raise
 
         self.repos.logs.write(
             level="WARNING", category="DATABASE", source="backup_service",
@@ -282,10 +349,79 @@ class BackupService(_GuardedService):
         return {"restored_from": str(source), "safety_copy": safety["path"],
                 "restart_required": True}
 
-    def _restore_sqlite(self, source: Path) -> None:
+    def _rollback_sqlite(self, safety: Path) -> bool:
+        """Put the pre-restore safety copy back after a failed restore.
+
+        Best effort by definition -- it runs on a path where something has
+        already gone wrong -- so it reports whether it worked instead of
+        raising over the top of the original failure.
+        """
+        if self.repos.db.dialect != "sqlite" or not safety.is_file():
+            return False
         target = Path(self.cfg.database.sqlite_path)
-        self.repos.db.close()
-        shutil.copy2(source, target)
+        try:
+            with self.repos.db.maintenance():
+                _clear_sqlite_sidecars(target)
+                shutil.copyfile(safety, target)
+                _clear_sqlite_sidecars(target)
+            return self.repos.db.integrity_check(str(target)) == "ok"
+        except Exception:
+            log.exception("Rollback to the safety copy failed")
+            return False
+
+    def _restore_sqlite(self, source: Path) -> None:
+        """Replace the live SQLite file with a backup, without corrupting it.
+
+        A SQLite store in WAL mode is three files -- ``db``, ``db-wal`` and
+        ``db-shm``. Copying the main file on its own leaves the other two
+        describing pages that no longer exist, and the next connection opens on
+        a WAL whose salt does not match the header it now sits in front of.
+        SQLite reports that as ``database disk image is malformed``, which is
+        what a restore used to produce every time.
+
+        So: check the backup before trusting it, hold every thread off the file
+        while it moves, swap it atomically, drop the stale sidecars, and check
+        the result. If any of that fails the safety copy goes back.
+        """
+        target = Path(self.cfg.database.sqlite_path)
+        db = self.repos.db
+
+        # Validate the backup before the live database is touched. Discovering
+        # a bad file afterwards means both copies are gone.
+        verdict = db.integrity_check(str(source))
+        if verdict != "ok":
+            raise ValidationError(
+                f"{source.name} is not a usable database backup",
+                detail=verdict,
+                hint="Pick a different backup file. The current database has "
+                     "not been changed.")
+
+        with db.maintenance():
+            _clear_sqlite_sidecars(target)
+            staged = target.with_name(target.name + ".restoring")
+            try:
+                # Staged in the destination directory so the final step is a
+                # same-filesystem rename: the live path is never a half-written
+                # file, even if the copy dies partway through.
+                shutil.copyfile(source, staged)
+                os.replace(staged, target)
+            except Exception as exc:
+                staged.unlink(missing_ok=True)
+                raise AethraError("The database could not be restored",
+                                  detail=str(exc)) from exc
+            finally:
+                staged.unlink(missing_ok=True)
+
+            # The sidecars belong to the file that was just replaced.
+            _clear_sqlite_sidecars(target)
+
+            result = db.integrity_check(str(target))
+            if result != "ok":
+                raise AethraError(
+                    "The restored database failed its integrity check",
+                    detail=result,
+                    hint="The safety copy taken before this restore is in the "
+                         "backups directory and can be restored instead.")
 
     def _restore_mysql(self, source: Path) -> None:
         client = shutil.which("mysql")
