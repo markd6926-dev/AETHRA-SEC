@@ -739,3 +739,60 @@ class TestConsoleStartsWhenAToolIsMissing:
 
     def test_nothing_is_unavailable_when_the_tools_resolve(self, platform):
         assert platform.unavailable_subsystems() == []
+
+
+class TestSignOutReturnsToSignIn:
+    """Signing out hands control back to the sign-in screen.
+
+    The console used to end the process on sign-out, so switching accounts
+    meant relaunching from the file manager. The launcher now loops, which
+    puts two new requirements on the platform: it has to survive a session
+    ending, and each session has to clean up after itself.
+    """
+
+    def test_the_platform_survives_a_sign_out(self, platform, admin):
+        platform.stop_monitoring()
+        platform.auth.logout(reason="LOGOUT")
+        assert not platform.auth.is_authenticated
+        # The shared machinery is still up for the next sign-in.
+        assert platform.repos.db.ping()
+        assert platform.simulated_subsystems() is not None
+
+    def test_a_different_account_can_sign_in_afterwards(self, platform, admin):
+        platform.auth.logout(reason="LOGOUT")
+        context = platform.auth.login("analyst", "Analyst@123")
+        assert context.username == "analyst"
+        assert platform.auth.is_authenticated
+
+    def test_repeated_sign_in_and_out_keeps_working(self, platform):
+        for username, password in (("admin", "Admin@123"),
+                                   ("analyst", "Analyst@123"),
+                                   ("admin", "Admin@123")):
+            assert platform.auth.login(username, password).username == username
+            platform.stop_monitoring()
+            platform.auth.logout(reason="LOGOUT")
+        assert not platform.auth.is_authenticated
+
+    def test_each_session_releases_its_event_queue(self, platform):
+        """A queue left subscribed fills up and starts dropping events."""
+        before = platform.bus.stats()["queues"]
+        for _ in range(3):
+            queue = platform.bus.queue_for("test.topic", name="ui")
+            platform.bus.release(queue)
+        assert platform.bus.stats()["queues"] == before
+
+    def test_an_unreleased_queue_would_accumulate(self, platform):
+        """Guards the assertion above: releasing is what keeps the count flat."""
+        before = platform.bus.stats()["queues"]
+        for _ in range(3):
+            platform.bus.queue_for("test.topic", name="ui")
+        assert platform.bus.stats()["queues"] == before + 3
+
+    def test_background_services_restart_cleanly_for_a_second_session(self, platform, admin):
+        platform.start_background_services(capture=False, user_id=1)
+        platform.stop_monitoring()
+        # Second sign-in: already-running services must not refuse or raise.
+        platform.start_background_services(capture=False, user_id=1)
+        states = {s["name"]: s["state"] for s in platform.service_statuses()}
+        assert states.get("correlation") == "RUNNING"
+        platform.stop_monitoring()

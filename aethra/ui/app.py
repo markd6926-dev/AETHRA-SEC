@@ -38,38 +38,61 @@ class AethraApp:
             self._fatal("AETHRA-SEC could not start", str(exc))
             return 2
 
+        # Sign in, run the console, and come back here if the operator signed
+        # out rather than quit -- switching accounts should not mean relaunching
+        # the application from the file manager. The platform outlives each
+        # session; only the console window and the user's own services do not.
+        while True:
+            if not self._sign_in():
+                break                      # the sign-in screen was cancelled
+
+            self._launch_console()
+            if self.window is None:
+                break
+            try:
+                self.window.mainloop()
+            except KeyboardInterrupt:
+                self.window.on_close()
+
+            signed_out = getattr(self.window, "sign_out_requested", False)
+            self.window = None
+            if not signed_out:
+                break                      # the console was closed for good
+
+        self._shutdown()
+        return 0
+
+    def _sign_in(self) -> bool:
+        """Show the sign-in screen. True once authenticated, False if cancelled."""
         import customtkinter as ctk
 
         from .login_window import LoginWindow
-        from .main_window import MainWindow
 
         # A hidden root owns the Tk main loop while the login dialog runs; the
         # console window replaces it once authentication succeeds.
         root = ctk.CTk()
         root.withdraw()
         root.title(APP_NAME)
+        authenticated = False
 
         def on_success(_context) -> None:
+            nonlocal authenticated
+            authenticated = True
             try:
                 root.destroy()
             except Exception:
                 pass
-            self._launch_console()
 
         LoginWindow(root, self.platform, on_success, theme=self.theme)
         try:
             root.mainloop()
         except KeyboardInterrupt:
             pass
-
-        if self.window is not None:
-            try:
-                self.window.mainloop()
-            except KeyboardInterrupt:
-                self.window.on_close()
-
-        self._shutdown()
-        return 0
+        try:
+            root.destroy()                 # a cancelled dialog leaves it alive
+        except Exception:
+            pass
+        return authenticated
 
     def _launch_console(self) -> None:
         from .main_window import MainWindow
