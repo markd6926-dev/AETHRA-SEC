@@ -899,3 +899,90 @@ class TestMissingToolsDoNotBreakStatusReporting:
         engine = ScanEngine(repos, cfg=config)
         assert engine.unavailable_reason == ""
         assert engine.is_simulated is True
+
+
+class TestPausingOnlyPausesTheDisplay:
+    """Pause freezes the live view, not the monitoring behind it.
+
+    Capture deliberately keeps running while the operator pauses -- a security
+    console that stops watching the wire because somebody wanted to read a
+    packet would miss whatever happened next, and would leave a hole in the
+    traffic baseline. But the paused branch skipped the whole of _handle apart
+    from the analyser, so paused packets were counted and then thrown away:
+    never written to the database, and never shown to the detectors.
+    """
+
+    @staticmethod
+    def _engine(repos, config):
+        from aethra.engines.packet.capture_engine import CaptureEngine
+
+        config.integrations.capture_mode = "simulated"
+        engine = CaptureEngine(repos, cfg=config)
+        engine.capture_id = repos.captures.open(
+            user_id=None, interface="test", source_mode=SourceMode.SIMULATED)
+        return engine
+
+    @staticmethod
+    def _packet(number):
+        return {"frame_number": number, "src_ip": "10.0.0.1", "dst_ip": "10.0.0.2",
+                "protocol": "TCP", "length": 100, "src_port": 1000,
+                "dst_port": 80, "info": f"packet {number}"}
+
+    def test_paused_packets_are_still_persisted(self, repos, config):
+        engine = self._engine(repos, config)
+        engine._handle(self._packet(1))
+        engine._handle(self._packet(2), display=False)   # paused
+        engine._flush(force=True)
+
+        stored = repos.db.query(
+            "SELECT frame_number FROM packets WHERE capture_id = %s",
+            (engine.capture_id,))
+        assert len(stored) == 2, "a packet seen while paused was never written"
+
+    def test_the_counter_matches_what_was_written(self, repos, config):
+        """The session row records the analyser's total, so they must agree."""
+        engine = self._engine(repos, config)
+        for number in range(1, 6):
+            engine._handle(self._packet(number), display=number > 3)
+        engine._flush(force=True)
+
+        stored = repos.db.query(
+            "SELECT id FROM packets WHERE capture_id = %s", (engine.capture_id,))
+        assert engine.analyzer.total_packets == len(stored)
+
+    def test_detectors_still_see_paused_packets(self, repos, config):
+        """Pausing the view must not switch intrusion detection off."""
+        engine = self._engine(repos, config)
+        seen = []
+        engine.add_hook(seen.append)
+
+        engine._handle(self._packet(1), display=False)
+        engine._handle(self._packet(2), display=False)
+        assert len(seen) == 2
+
+    def test_the_live_view_does_stop(self, repos, config):
+        """The half that pause is actually for."""
+        engine = self._engine(repos, config)
+        engine._handle(self._packet(1))
+        before = len(engine.recent_packets())
+
+        for number in range(2, 8):
+            engine._handle(self._packet(number), display=False)
+        assert len(engine.recent_packets()) == before
+
+    def test_published_events_stop_while_paused(self, repos, config, bus):
+        engine = self._engine(repos, config)
+        queue = bus.queue_for(str(Topic.CAPTURE_PACKET), name="test")
+        try:
+            engine._handle(self._packet(1), display=False)
+            engine._handle(self._packet(2), display=False)
+            assert queue.drain(limit=10) == []
+        finally:
+            bus.release(queue)
+
+    def test_counting_continues_while_paused(self, repos, config):
+        """The existing intent: rates and the baseline stay accurate."""
+        engine = self._engine(repos, config)
+        engine._handle(self._packet(1), display=False)
+        engine._handle(self._packet(2), display=False)
+        assert engine.analyzer.total_packets == 2

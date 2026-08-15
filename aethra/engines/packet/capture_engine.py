@@ -257,9 +257,14 @@ class CaptureEngine(BackgroundService):
                 if self._stop.is_set():
                     break
                 if self._pause.is_set():
-                    # Paused means "stop showing me", not "stop capturing" --
-                    # the analyser keeps counting so rates stay accurate.
-                    self.analyzer.observe(packet)
+                    # Paused means "stop showing me", not "stop monitoring".
+                    # Counting, persistence and the detectors all carry on;
+                    # only the live view stops moving. Skipping the rest of
+                    # _handle used to drop paused packets from the database and
+                    # hide them from the heuristics, so pausing the view left
+                    # the packet counter describing rows that were never
+                    # written and quietly disabled detection while it lasted.
+                    self._handle(packet, display=False)
                     continue
                 self._handle(packet)
         except CaptureError as exc:
@@ -274,14 +279,21 @@ class CaptureEngine(BackgroundService):
                 log.exception("Capture loop crashed")
                 self._set_state(ServiceState.ERROR, str(exc))
 
-    def _handle(self, packet: Dict[str, Any]) -> None:
+    def _handle(self, packet: Dict[str, Any], *, display: bool = True) -> None:
+        """Process one packet. ``display=False`` while the view is paused.
+
+        Everything that makes the packet *count* -- the analyser, the
+        detectors, the database -- runs either way. Only the two steps that
+        move the live view are skipped, because those are what pause is for.
+        """
         packet.setdefault("ts", datetime.now())
         packet["capture_id"] = self.capture_id
 
         self.analyzer.observe(packet)
 
-        with self._ring_lock:
-            self._ring.append(packet)
+        if display:
+            with self._ring_lock:
+                self._ring.append(packet)
 
         for hook in self._hooks:
             try:
@@ -299,7 +311,7 @@ class CaptureEngine(BackgroundService):
         # Publishing every packet would swamp the UI queue at high rates. The
         # limiter keeps the live view responsive; the ring buffer still holds
         # everything for the table to read.
-        if self._publish_limiter.allow():
+        if display and self._publish_limiter.allow():
             self.bus.publish(Topic.CAPTURE_PACKET, packet, source="capture")
 
     def _flush(self, force: bool = False) -> int:
