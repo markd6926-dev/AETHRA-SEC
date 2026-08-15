@@ -148,7 +148,12 @@ class BaseView(ctk.CTkFrame):
             try:
                 result = fn(*args, **kwargs)
             except Exception as exc:
-                self.after(0, lambda: self._async_error(exc))
+                # Bound here on purpose: `except ... as exc` unbinds the name at
+                # the end of the block, so a lambda that closes over it raises
+                # NameError once Tk finally runs the callback, and the failure
+                # is swallowed instead of reported.
+                failure = exc
+                self.after(0, lambda: self._async_error(failure))
                 return
             if on_done is not None:
                 self.after(0, lambda: self.safe(on_done, result))

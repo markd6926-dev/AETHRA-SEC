@@ -244,14 +244,28 @@ class TestBackgroundService:
         service.start()
         time.sleep(0.05)
         service.pause()
-        time.sleep(0.05)          # let any in-flight cycle finish
+
+        # Wait for the counter to settle rather than assuming a fixed margin is
+        # enough for the in-flight cycle. On a loaded machine it sometimes was
+        # not, and the sample below caught a cycle that had already been
+        # allowed to finish -- a flaky failure that said nothing about pause.
+        previous = -1
+        for _ in range(100):
+            time.sleep(0.01)
+            if service.count == previous:
+                break
+            previous = service.count
         paused_at = service.count
+
         time.sleep(0.15)
-        assert service.count == paused_at
+        assert service.count == paused_at, "a paused service kept working"
         service.resume()
-        time.sleep(0.05)
+        for _ in range(100):
+            if service.count > paused_at:
+                break
+            time.sleep(0.01)
         service.stop()
-        assert service.count > paused_at
+        assert service.count > paused_at, "a resumed service did not restart"
 
     def test_cycle_failure_sets_error_state_but_keeps_running(self):
         service = _Counter(EventBus(), fail=True)

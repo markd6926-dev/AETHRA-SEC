@@ -228,16 +228,20 @@ class LoginWindow(ctk.CTkToplevel):
                          name="aethra-login", daemon=True).start()
 
     def _authenticate(self, username: str, password: str) -> None:
+        # The message is read out here, not inside the callback. Python unbinds
+        # the name in `except ... as exc` when the block ends, and the callback
+        # does not run until Tk gets round to it -- referring to `exc` from in
+        # there raised NameError inside the Tk callback, so the error was never
+        # displayed and the button stayed on "Signing in..." for good.
         try:
             context = self.platform.auth.login(username, password)
-        except (AccountLocked, AccountDisabled) as exc:
-            self.after(0, lambda: self._show_error(exc.user_message()))
-        except AuthError as exc:
-            self.after(0, lambda: self._show_error(exc.user_message()))
+        except (AccountLocked, AccountDisabled, AuthError) as exc:
+            message = exc.user_message()
+            self.after(0, lambda: self._show_error(message))
         except Exception as exc:
             log.exception("Unexpected sign-in failure")
-            self.after(0, lambda: self._show_error(
-                f"Sign-in failed unexpectedly: {exc}"))
+            message = f"Sign-in failed unexpectedly: {exc}"
+            self.after(0, lambda: self._show_error(message))
         else:
             self.after(0, lambda: self._succeed(context))
 
