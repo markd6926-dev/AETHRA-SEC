@@ -853,3 +853,49 @@ class TestRecommender:
         coverage = recommender.coverage()
         assert coverage["open_threats"] == 1
         assert coverage["coverage_percent"] == 100.0
+
+
+class TestMissingToolsDoNotBreakStatusReporting:
+    """Real-data-only mode with a tool missing must still start.
+
+    ``build_adapter`` correctly refuses to substitute generated findings when
+    ``allow_simulated_mode`` is off. That refusal used to escape through
+    ``is_simulated`` -- a status property -- and killed the app while the login
+    window was drawing, locking the operator out of the settings and
+    diagnostics screens that would have explained it.
+    """
+
+    @staticmethod
+    def _engine(repos, config, monkeypatch):
+        from aethra.engines.scanning import nmap_adapter
+        from aethra.engines.scanning.scan_engine import ScanEngine
+
+        monkeypatch.setattr(nmap_adapter, "find_nmap", lambda path="": "")
+        config.integrations.nmap_mode = "auto"
+        config.security.allow_simulated_mode = False
+        return ScanEngine(repos, cfg=config)
+
+    def test_is_simulated_answers_instead_of_raising(self, repos, config, monkeypatch):
+        engine = self._engine(repos, config, monkeypatch)
+        assert engine.is_simulated is False
+
+    def test_a_missing_tool_is_reported_as_unavailable_not_simulated(
+            self, repos, config, monkeypatch):
+        """An absent scanner produces no data; badging it "generated" is a lie."""
+        engine = self._engine(repos, config, monkeypatch)
+        assert engine.is_simulated is False
+        assert "nmap" in engine.unavailable_reason.lower()
+
+    def test_availability_still_describes_the_failure(self, repos, config, monkeypatch):
+        engine = self._engine(repos, config, monkeypatch)
+        info = engine.availability()
+        assert info["mode"] == "UNAVAILABLE"
+        assert info.get("error")
+
+    def test_a_working_engine_reports_no_reason(self, repos, config):
+        from aethra.engines.scanning.scan_engine import ScanEngine
+
+        config.integrations.nmap_mode = "simulated"
+        engine = ScanEngine(repos, cfg=config)
+        assert engine.unavailable_reason == ""
+        assert engine.is_simulated is True

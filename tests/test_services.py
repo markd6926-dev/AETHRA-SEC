@@ -698,3 +698,44 @@ class TestPlatform:
     def test_shutdown_is_idempotent(self, platform):
         platform.shutdown()
         platform.shutdown()      # must not raise
+
+
+class TestConsoleStartsWhenAToolIsMissing:
+    """Real-data-only mode must not lock the operator out.
+
+    With simulation switched off and Nmap absent, the console has to start and
+    say so. It used to raise ToolUnavailable while the login window was being
+    drawn, so the only way to reach Settings or Diagnostics was to edit the
+    config file by hand.
+    """
+
+    @pytest.fixture
+    def strict(self, platform, config, monkeypatch):
+        from aethra.engines.scanning import nmap_adapter
+
+        monkeypatch.setattr(nmap_adapter, "find_nmap", lambda path="": "")
+        config.integrations.nmap_mode = "auto"
+        config.security.allow_simulated_mode = False
+        platform.scan_engine._adapter = None       # force a rebuild
+        return platform
+
+    def test_simulated_subsystems_does_not_raise(self, strict):
+        assert isinstance(strict.simulated_subsystems(), list)
+
+    def test_the_missing_tool_is_not_listed_as_simulated(self, strict):
+        assert "Vulnerability Assessment (Nmap)" not in strict.simulated_subsystems()
+
+    def test_the_missing_tool_is_listed_as_unavailable_with_a_reason(self, strict):
+        rows = strict.unavailable_subsystems()
+        entry = next(r for r in rows if r["subsystem"].startswith("Vulnerability"))
+        assert entry["reason"]
+
+    def test_summary_still_renders(self, strict):
+        summary = strict.summary()
+        assert "simulated" in summary and "unavailable" in summary
+
+    def test_integration_status_still_renders(self, strict):
+        assert strict.integration_status()["nmap"]["mode"] == "UNAVAILABLE"
+
+    def test_nothing_is_unavailable_when_the_tools_resolve(self, platform):
+        assert platform.unavailable_subsystems() == []

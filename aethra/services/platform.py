@@ -309,16 +309,44 @@ class Platform:
         }
 
     def simulated_subsystems(self) -> List[str]:
+        """Which subsystems generate their data instead of observing it.
+
+        Read by the login window and the dashboard banner, so it answers for
+        every subsystem it can and never raises. A subsystem whose tool is
+        missing entirely is not listed here -- it is not generating anything --
+        see :meth:`unavailable_subsystems`.
+        """
         simulated = []
-        if self.scan_engine.is_simulated:
-            simulated.append("Vulnerability Assessment (Nmap)")
-        if self.capture_engine.is_simulated:
-            simulated.append("Traffic Monitoring (PyShark)")
-        if self.ids_engine.is_simulated:
-            simulated.append("Intrusion Detection (Snort)")
+        for engine, label in ((self.scan_engine, "Vulnerability Assessment (Nmap)"),
+                              (self.capture_engine, "Traffic Monitoring (PyShark)"),
+                              (self.ids_engine, "Intrusion Detection (Snort)")):
+            try:
+                if engine.is_simulated:
+                    simulated.append(label)
+            except Exception:               # pragma: no cover - defensive
+                log.debug("Could not read the mode of %s", label, exc_info=True)
         if self.db.dialect == "sqlite":
             simulated.append("Database (SQLite fallback)")
         return simulated
+
+    def unavailable_subsystems(self) -> List[Dict[str, str]]:
+        """Subsystems that can neither observe nor simulate, and why.
+
+        This is the state real-data-only mode produces when a tool is missing:
+        simulation is refused by configuration, so the subsystem does nothing
+        at all. Saying so plainly is the whole point -- the alternative is a
+        console that looks healthy and quietly reports nothing.
+        """
+        rows: List[Dict[str, str]] = []
+        for engine, label in ((self.scan_engine, "Vulnerability Assessment (Nmap)"),
+                              (self.capture_engine, "Traffic Monitoring (PyShark)")):
+            try:
+                reason = engine.unavailable_reason
+            except Exception as exc:        # pragma: no cover - defensive
+                reason = str(exc)
+            if reason:
+                rows.append({"subsystem": label, "reason": reason})
+        return rows
 
     def summary(self) -> Dict[str, Any]:
         return {
@@ -328,6 +356,7 @@ class Platform:
             "database": self.db.info(),
             "services": self.service_statuses(),
             "simulated": self.simulated_subsystems(),
+            "unavailable": self.unavailable_subsystems(),
             "warnings": self.startup_warnings,
             "event_bus": self.bus.stats(),
             "user": (self.auth.current_user.to_public_dict()

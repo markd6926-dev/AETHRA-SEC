@@ -31,7 +31,7 @@ from ...core.constants import (
     Topic,
 )
 from ...core.event_bus import EventBus, get_bus
-from ...core.exceptions import CaptureError, PrivilegeError
+from ...core.exceptions import AethraError, CaptureError, PrivilegeError
 from ...core.service import BackgroundService
 from ...database.repositories import RepositoryBundle
 from ...utils.concurrency import RateLimiter
@@ -132,8 +132,32 @@ class CaptureEngine(BackgroundService):
         return self.source.source_mode
 
     @property
+    def unavailable_reason(self) -> str:
+        """Why capture cannot run, or "" when it can.
+
+        Non-empty means tshark is missing and simulation is switched off, so
+        there is no source to read at all.
+        """
+        try:
+            self.source
+            return ""
+        except AethraError as exc:
+            return exc.message
+        except Exception as exc:                 # pragma: no cover - defensive
+            return str(exc)
+
+    @property
     def is_simulated(self) -> bool:
-        return self.source_mode == SourceMode.SIMULATED
+        """Whether packets would be generated rather than captured.
+
+        A status question, so it answers rather than raising. A source that
+        cannot be built is unavailable rather than simulated -- see
+        :attr:`unavailable_reason`.
+        """
+        try:
+            return self.source_mode == SourceMode.SIMULATED
+        except Exception:
+            return False
 
     def availability(self) -> Dict[str, Any]:
         """Describe the capture source without ever raising.
