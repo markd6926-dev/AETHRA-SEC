@@ -4,6 +4,8 @@ from __future__ import annotations
 import datetime as dt
 import sqlite3
 import threading
+from pathlib import Path
+from typing import Dict, List
 
 import pytest
 
@@ -20,6 +22,63 @@ class TestSchema:
     def test_both_dialects_render(self):
         assert "CREATE TABLE" in schema.render_schema(schema.MYSQL)
         assert "CREATE TABLE" in schema.render_schema(schema.SQLITE)
+
+    def test_create_database_is_opt_in(self):
+        """The application connects to a database that already exists.
+
+        Its credentials should not carry CREATE DATABASE rights, so the
+        preamble must never appear in the DDL the application itself renders.
+        """
+        assert "CREATE DATABASE" not in schema.render_schema(schema.MYSQL)
+        assert "CREATE DATABASE" in schema.render_schema(
+            schema.MYSQL, create_database=True)
+
+    def test_create_database_names_the_configured_schema(self):
+        sql = schema.render_schema(schema.MYSQL, create_database=True)
+        assert f"CREATE DATABASE IF NOT EXISTS `{schema.DATABASE_NAME}`" in sql
+        assert f"USE `{schema.DATABASE_NAME}`;" in sql
+        # utf8mb4 matters: hostnames, service banners and packet summaries all
+        # carry text this platform does not control.
+        assert "utf8mb4" in sql
+
+        custom = schema.render_schema(schema.MYSQL, create_database=True,
+                                      database_name="aethra_lab2")
+        assert "`aethra_lab2`" in custom
+
+    def test_sqlite_has_no_create_database_statement(self):
+        """SQLite has no server -- the file is the database.
+
+        Emitting anything executable here would fail on the one dialect that
+        is meant to need no setup at all, so the preamble is comment-only.
+        """
+        preamble = schema.render_create_database(schema.SQLITE)
+        # Checked line by line rather than by searching for the phrase: the
+        # preamble explains its own absence, so "CREATE DATABASE" legitimately
+        # appears inside the comment text.
+        for line in preamble.splitlines():
+            assert not line.strip() or line.lstrip().startswith("--"), \
+                f"executable SQL in the SQLite preamble: {line!r}"
+
+        # And the full SQLite render stays executable, preamble included.
+        connection = sqlite3.connect(":memory:")
+        connection.executescript(
+            schema.render_schema(schema.SQLITE, create_database=True))
+        # sqlite_% excluded: SQLite adds sqlite_sequence of its own accord to
+        # track AUTOINCREMENT, and it is not part of this schema.
+        count = connection.execute(
+            "SELECT COUNT(*) FROM sqlite_master "
+            "WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchone()[0]
+        assert count == len(schema.TABLES)
+
+    def test_committed_install_script_matches_the_schema(self):
+        published = Path(__file__).resolve().parents[1] / "docs" / "install_mysql.sql"
+        if not published.exists():
+            pytest.skip("docs/install_mysql.sql is not present in this checkout")
+        assert published.read_text(encoding="utf-8") == schema.render_schema(
+            schema.MYSQL, create_database=True), \
+            ("docs/install_mysql.sql is out of date -- regenerate with "
+             "python -m aethra.database.schema --dialect mysql "
+             "--create-database --out docs/install_mysql.sql")
 
     def test_sqlite_schema_actually_executes(self):
         connection = sqlite3.connect(":memory:")
@@ -53,6 +112,76 @@ class TestSchema:
                 assert fk.ref_table in names, \
                     f"{table.name} references unknown table {fk.ref_table}"
 
+    def test_foreign_keys_reference_real_columns(self):
+        for table in schema.TABLES:
+            own = {c.name for c in table.columns}
+            for fk in table.foreign_keys:
+                missing = set(fk.columns) - own
+                assert not missing, f"{table.name} FK on missing column {missing}"
+                target = schema.TABLE_INDEX[fk.ref_table]
+                target_columns = {c.name for c in target.columns}
+                missing = set(fk.ref_columns) - target_columns
+                assert not missing, \
+                    f"{table.name} references missing {fk.ref_table}.{missing}"
+
+    def test_tables_are_declared_before_they_are_referenced(self):
+        """MySQL rejects a FK whose target does not exist yet.
+
+        SQLite tolerates it, so without this check a forward reference passes
+        every local test and only fails on the production database.
+        """
+        seen = set()
+        for table in schema.TABLES:
+            for fk in table.foreign_keys:
+                assert fk.ref_table in seen or fk.ref_table == table.name, (
+                    f"{table.name} references {fk.ref_table} before it is "
+                    f"declared; move {fk.ref_table} earlier in TABLES")
+            seen.add(table.name)
+
+    def test_deleting_a_user_never_erases_security_history(self):
+        """No table may cascade-delete from `users`.
+
+        Removing an operator must not take their scans, alerts, reports or
+        audit trail with them -- that is precisely the record you need after
+        an account is removed.
+        """
+        # Two exemptions, both per-user transient state rather than record:
+        #   user_sessions  live auth state -- a token outliving its user is a
+        #                  security hazard, and the sign-in is in audit_logs
+        #   notifications  a delivery queue -- the alerts and threats it points
+        #                  at are preserved independently
+        transient = {"user_sessions", "notifications"}
+
+        for table in schema.TABLES:
+            for fk in table.foreign_keys:
+                if fk.ref_table != "users" or table.name in transient:
+                    continue
+                assert fk.on_delete == "SET NULL", (
+                    f"{table.name}.{fk.columns[0]} cascades from users; "
+                    "deleting an operator would erase their history")
+
+    def test_required_foreign_keys_are_not_nullable(self):
+        """A CASCADE parent that owns its children should be mandatory."""
+        owned = {("ports", "scan_host_id"), ("scan_hosts", "scan_id"),
+                 ("packets", "capture_id"), ("flows", "capture_id"),
+                 ("threat_evidence", "threat_id"),
+                 ("vulnerabilities", "scan_host_id")}
+        for table in schema.TABLES:
+            columns = {c.name: c for c in table.columns}
+            for fk in table.foreign_keys:
+                key = (table.name, fk.columns[0])
+                if key in owned:
+                    assert not columns[key[1]].null, \
+                        f"{key[0]}.{key[1]} owns its parent link and must be NOT NULL"
+
+    def test_alerts_link_to_their_correlated_threat(self):
+        alerts = schema.TABLE_INDEX["alerts"]
+        fk = next((f for f in alerts.foreign_keys if f.ref_table == "threats"),
+                  None)
+        assert fk is not None, "alerts.threat_id must be a real foreign key"
+        assert fk.on_delete == "SET NULL", \
+            "resolving a threat must not delete the alerts that evidenced it"
+
     def test_hot_columns_are_indexed(self):
         """Query paths the UI hits constantly must not be table scans."""
         expected = {
@@ -77,8 +206,202 @@ class TestSchema:
 
 
 # --------------------------------------------------------------------------- #
+# Entity relationship diagram
+#
+# The ERD is generated from the same table definitions as the DDL, so these
+# tests guard the property that makes that worth doing: a diagram that cannot
+# describe a schema the database does not have.
+# --------------------------------------------------------------------------- #
+class TestEntityRelationshipDiagram:
+    def test_every_table_belongs_to_exactly_one_subject_area(self):
+        assigned: Dict[str, List[str]] = {}
+        for domain, tables in schema.DOMAINS.items():
+            for table in tables:
+                assigned.setdefault(table, []).append(domain)
+
+        declared = {t.name for t in schema.TABLES}
+        assert not (declared - set(assigned)), \
+            f"tables missing from DOMAINS: {sorted(declared - set(assigned))}"
+        assert not (set(assigned) - declared), \
+            f"DOMAINS names unknown tables: {sorted(set(assigned) - declared)}"
+
+        duplicated = {t: d for t, d in assigned.items() if len(d) > 1}
+        assert not duplicated, f"tables in more than one area: {duplicated}"
+
+    def test_diagram_is_well_formed_mermaid(self):
+        """Parse the output rather than trusting the generator.
+
+        A malformed diagram renders as an error box on GitHub, which nobody
+        notices until a marker opens the document.
+        """
+        lines = schema.render_erd().splitlines()
+        assert lines[0] == "erDiagram"
+
+        declared = {t.name for t in schema.TABLES}
+        boxes, open_box = set(), None
+        for line in lines[1:]:
+            body = line.strip()
+            if not body:
+                continue
+            if open_box is None and body.endswith("{"):
+                open_box = body[:-1].strip()
+                assert open_box in declared, f"entity {open_box!r} is not a table"
+                assert open_box not in boxes, f"{open_box} is drawn twice"
+                continue
+            if body == "}":
+                assert open_box is not None, "closing brace without an entity"
+                boxes.add(open_box)
+                open_box = None
+                continue
+            if open_box is not None:
+                # `type name [PK|FK|UK] ["comment"]`
+                assert len(body.split()) >= 2, f"malformed attribute: {body!r}"
+                continue
+            left, card, right, colon = body.split(maxsplit=3)
+            assert card in ("||--o{", "|o--o{"), f"bad cardinality: {body!r}"
+            assert left in declared and right in declared, f"unknown table: {body!r}"
+            assert colon.startswith(': "') and colon.endswith('"'), \
+                f"unlabelled relationship: {body!r}"
+
+        assert open_box is None, f"entity {open_box} is never closed"
+        assert boxes == declared, f"missing entity boxes: {declared - boxes}"
+
+    def test_every_foreign_key_carries_a_hand_written_label(self):
+        """`orders |o--o{ items : "scan_host"` tells a reader nothing.
+
+        The generator falls back to the column name so a new foreign key still
+        renders, but the fallback is not good enough to publish -- this is what
+        makes adding one without a label a test failure rather than a silent
+        downgrade in the document.
+        """
+        unlabelled = [
+            (table.name, fk.columns[0])
+            for table in schema.TABLES for fk in table.foreign_keys
+            if (table.name, fk.columns[0]) not in schema.RELATIONSHIP_LABELS
+        ]
+        assert not unlabelled, \
+            f"add RELATIONSHIP_LABELS entries for: {unlabelled}"
+
+    def test_keys_only_view_keeps_keys_and_drops_the_rest(self):
+        keys = schema.render_erd(keys_only=True)
+        users = keys.split("    users {")[1].split("}")[0]
+        assert "PK" in users and "UK" in users
+        assert "password_hash" not in users, "keys-only view leaked an attribute"
+
+    def test_domain_diagrams_cover_the_whole_schema(self):
+        seen = set()
+        for domain in schema.DOMAINS:
+            rendered = schema.render_erd(domain)
+            for table in schema.DOMAINS[domain]:
+                assert f"    {table} {{" in rendered
+                seen.add(table)
+        assert seen == {t.name for t in schema.TABLES}
+
+    def test_committed_diagram_matches_the_schema(self):
+        """docs/ERD.md is committed, so it can go stale. This is the guard.
+
+        Regenerate with:
+            python -m aethra.database.schema --erd docs/ERD.md
+        """
+        published = Path(__file__).resolve().parents[1] / "docs" / "ERD.md"
+        if not published.exists():
+            pytest.skip("docs/ERD.md is not present in this checkout")
+        assert published.read_text(encoding="utf-8") == schema.render_erd_document(), \
+            "docs/ERD.md is out of date -- regenerate it"
+
+    def test_relationship_map_in_database_doc_is_complete(self):
+        """DATABASE.md's overview diagram is hand-arranged, not generated.
+
+        It is grouped for reading rather than sorted alphabetically, which is
+        worth keeping -- but hand-arranged means it can quietly fall behind the
+        schema, so every edge is checked back against a real foreign key and
+        every foreign key must appear.
+        """
+        doc = Path(__file__).resolve().parents[1] / "docs" / "DATABASE.md"
+        if not doc.exists():
+            pytest.skip("docs/DATABASE.md is not present in this checkout")
+
+        text = doc.read_text(encoding="utf-8")
+        start = text.index("```mermaid")
+        block = text[text.index("erDiagram", start):text.index("```", start + 3)]
+
+        declared = {t.name for t in schema.TABLES}
+        foreign_keys = {
+            (t.name, fk.ref_table, fk.columns[0])
+            for t in schema.TABLES for fk in t.foreign_keys
+        }
+
+        drawn = set()
+        for line in block.splitlines()[1:]:
+            body = line.strip()
+            if not body:
+                continue
+            parent, card, child, rest = body.split(maxsplit=3)
+            assert card in ("||--o{", "|o--o{"), f"bad cardinality: {body!r}"
+            assert parent in declared and child in declared, f"unknown: {body!r}"
+            label = rest.split(":", 1)[1].strip().strip('"')
+            edge = next(
+                (k for k in foreign_keys if k[0] == child and k[1] == parent
+                 and schema.RELATIONSHIP_LABELS.get((k[0], k[2])) == label), None)
+            assert edge, f"DATABASE.md draws a relationship that does not exist: {body!r}"
+            drawn.add(edge)
+
+        assert drawn == foreign_keys, \
+            f"DATABASE.md is missing relationships: {sorted(foreign_keys - drawn)}"
+
+
+# --------------------------------------------------------------------------- #
 # Connection
 # --------------------------------------------------------------------------- #
+class TestDamagedStoreIsReportedClearly:
+    """Opening a damaged file must explain itself rather than raise from deep
+    inside a schema statement, which is all the operator used to see."""
+
+    @staticmethod
+    def _config(tmp_path, contents: bytes, *, wal: bool = False):
+        from aethra.core.config import AppConfig
+
+        path = tmp_path / "aethra.sqlite3"
+        path.write_bytes(contents)
+        if wal:
+            (tmp_path / "aethra.sqlite3-wal").write_bytes(b"stale log")
+        cfg = AppConfig()
+        cfg.database.driver = "sqlite"
+        cfg.database.sqlite_path = str(path)
+        return cfg
+
+    def test_unreadable_file_raises_connection_failed(self, tmp_path):
+        from aethra.core.exceptions import ConnectionFailed
+        from aethra.database.connection import Database
+
+        cfg = self._config(tmp_path, b"this is not a database" * 100)
+        with pytest.raises(ConnectionFailed) as err:
+            Database(cfg).connect()
+        assert "could not be opened" in err.value.message
+        assert err.value.hint
+
+    def test_a_leftover_wal_is_named_in_the_hint(self, tmp_path):
+        from aethra.core.exceptions import ConnectionFailed
+        from aethra.database.connection import Database
+
+        cfg = self._config(tmp_path, b"this is not a database" * 100, wal=True)
+        with pytest.raises(ConnectionFailed) as err:
+            Database(cfg).connect()
+        assert "aethra.sqlite3-wal" in err.value.hint
+        # Never advise deleting it: a valid log can hold committed data.
+        assert "move it aside" in err.value.hint
+
+    def test_a_healthy_store_opens_normally(self, tmp_path):
+        from aethra.database.connection import Database
+
+        cfg = self._config(tmp_path, b"")
+        cfg.database.sqlite_path = str(tmp_path / "fresh.sqlite3")
+        db = Database(cfg)
+        assert db.connect() == "sqlite"
+        assert db.ping()
+        db.close_all()
+
+
 class TestDatabase:
     def test_connects_and_pings(self, db):
         assert db.connected

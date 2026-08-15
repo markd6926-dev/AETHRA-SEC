@@ -37,6 +37,10 @@ class TrafficView(BaseView):
     subtitle = "Real-time packet capture, flow tracking and protocol analysis"
     auto_refresh = 4.0
 
+    #: How long a live capture may deliver nothing before the view says so.
+    #: Long enough that a genuinely idle segment is not accused prematurely.
+    SILENT_CAPTURE_SECONDS = 20.0
+
     def build(self) -> None:
         self._paused = False
         self._live_rows = 0
@@ -280,13 +284,32 @@ class TrafficView(BaseView):
         running = stats.get("running")
         text = "Stopped"
         colour = palette.text_faint
-        if running:
+        if stats.get("degraded"):
+            # Alive but its cycles are failing, so no packets are arriving.
+            # Saying "Stopped" here sends the operator to press Start, which
+            # cannot help; naming the fault points at what actually needs
+            # fixing.
+            error = stats.get("last_error") or "the capture cycle is failing"
+            text = f"Capture error  ·  {error}  ·  press Stop, then Start"
+            colour = palette.critical
+        elif running:
             text = (f"Capturing on {stats.get('interface', '?')}"
                     + (f"  ·  filter: {stats['filter']}" if stats.get("filter") else "")
                     + (f"  ·  baseline {stats.get('baseline_pps', 0):.0f} pps"))
             colour = palette.success
             if stats.get("simulated"):
                 text += "  ·  SIMULATED"
+                colour = palette.medium
+            elif (not stats.get("packets")
+                  and stats.get("uptime", 0) > self.SILENT_CAPTURE_SECONDS
+                  and not self._paused):
+                # A live capture delivering nothing looks exactly like a quiet
+                # network, and the operator has no way to tell which they are
+                # looking at. After this long on a real segment, silence is
+                # the more likely reading.
+                text = (f"No packets on {stats.get('interface', '?')} after "
+                        f"{stats.get('uptime', 0):.0f}s  ·  check Npcap is "
+                        f"installed and the adapter is connected")
                 colour = palette.medium
             if self._paused:
                 text += "  ·  display paused"

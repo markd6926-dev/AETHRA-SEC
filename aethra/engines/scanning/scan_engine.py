@@ -25,7 +25,7 @@ from ...core.constants import (
     Topic,
 )
 from ...core.event_bus import EventBus, get_bus
-from ...core.exceptions import ScanError, ValidationError
+from ...core.exceptions import AethraError, ScanError, ValidationError
 from ...database.repositories import RepositoryBundle
 from ...models.security import Scan
 from ...utils import validators
@@ -93,12 +93,51 @@ class ScanEngine:
         return self.adapter.source_mode
 
     @property
+    def unavailable_reason(self) -> str:
+        """Why the scanner cannot run, or "" when it can.
+
+        Non-empty means neither real nor simulated: Nmap is missing and
+        simulation is switched off, so there is nothing to fall back to.
+        """
+        try:
+            self.adapter
+            return ""
+        except AethraError as exc:
+            return exc.message
+        except Exception as exc:                 # pragma: no cover - defensive
+            return str(exc)
+
+    @property
     def is_simulated(self) -> bool:
-        return self.adapter.source_mode == SourceMode.SIMULATED
+        """Whether findings would be generated rather than observed.
+
+        A status question, so it answers rather than raising. When the adapter
+        cannot be built at all the answer is False -- an absent scanner is
+        unavailable, not simulating, and reporting it as simulated would put a
+        "generated data" badge on a subsystem that is producing no data at all.
+        Ask :attr:`unavailable_reason` for that case.
+        """
+        try:
+            return self.adapter.source_mode == SourceMode.SIMULATED
+        except Exception:
+            return False
 
     def availability(self) -> Dict[str, Any]:
+        """Describe the scanner without ever raising.
+
+        This is what the health monitor and the diagnostics screen call, so it
+        has to survive the case it exists to report. Building the adapter
+        raises when the tool is missing and simulation is disallowed -- letting
+        that escape took down the health service every cycle, which is the
+        wrong way round: a monitor must not die because the thing it monitors
+        is broken.
+        """
         info = BaseNmapAdapter.availability()
-        info["mode"] = str(self.source_mode)
+        try:
+            info["mode"] = str(self.source_mode)
+        except Exception as exc:
+            info["mode"] = "UNAVAILABLE"
+            info["error"] = getattr(exc, "message", str(exc))
         return info
 
     # ------------------------------------------------------------- status --

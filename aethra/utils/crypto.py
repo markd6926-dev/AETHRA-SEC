@@ -103,16 +103,35 @@ def generate_token(length: int = 32) -> str:
     return secrets.token_urlsafe(length)
 
 
+#: Redraws allowed before ``generate_password`` gives up rather than looping.
+_GENERATE_ATTEMPTS = 64
+
+
 def generate_password(length: int = 16) -> str:
-    """Generate a password that satisfies the default policy."""
+    """Generate a password that satisfies the default policy.
+
+    The candidate is checked with :func:`check_password` rather than against a
+    restated copy of the rules. A hand-rolled copy drifts: this function once
+    tested only for the four character classes, so roughly one suggestion in a
+    few hundred came back with a run like ``2222`` -- accepted here, rejected by
+    the form the operator then pasted it into.
+
+    ``length`` below the policy minimum would never pass, so it is raised to a
+    value that can; the caller asked for a usable password, not a specific
+    number of characters.
+    """
     alphabet = string.ascii_letters + string.digits + "!@#$%^&*-_=+"
-    while True:
+    length = max(length, 12)
+    for _ in range(_GENERATE_ATTEMPTS):
         candidate = "".join(secrets.choice(alphabet) for _ in range(length))
-        if (any(c.islower() for c in candidate)
-                and any(c.isupper() for c in candidate)
-                and any(c.isdigit() for c in candidate)
-                and any(c in "!@#$%^&*-_=+" for c in candidate)):
+        if check_password(candidate).ok:
             return candidate
+    # Unreachable in practice: each draw succeeds with probability >0.9, so
+    # this needs ~64 consecutive failures. Fail loudly rather than hand back a
+    # password that does not meet the policy.
+    raise RuntimeError(
+        f"could not generate a policy-compliant password in "
+        f"{_GENERATE_ATTEMPTS} attempts")
 
 
 def file_checksum(path: str, algorithm: str = "sha256") -> str:

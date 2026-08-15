@@ -62,9 +62,12 @@ def _preflight(*, needs_gui: bool = True) -> int:
 def main() -> int:
     argv = sys.argv[1:]
 
-    # --version, --help and --check must work without a GUI toolkit present.
+    # The diagnostic modes must work without a GUI toolkit present: they exist
+    # for exactly the machine where something is missing, and a lab admin over
+    # SSH needs the report, not a complaint about Tkinter.
+    headless = {"--check", "--capture-test"}
     if not ({"--version", "--help", "-h"} & set(argv)):
-        code = _preflight(needs_gui="--check" not in argv)
+        code = _preflight(needs_gui=not (headless & set(argv)))
         if code:
             return code
 

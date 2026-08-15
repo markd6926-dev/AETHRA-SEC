@@ -15,9 +15,11 @@ Normalised packet::
 """
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
 import os
+import re
 import random
 import shutil
 import subprocess
@@ -31,7 +33,13 @@ from typing import Any, Dict, Iterator, List, Optional
 from ...core.config import AppConfig, get_config
 from ...core.constants import SourceMode
 from ...core.exceptions import CaptureError, PrivilegeError, ToolUnavailable
-from ...utils.netutils import default_interface, local_ip, normalise_mac
+from ...utils.netutils import (
+    _tshark_interfaces,
+    default_interface,
+    local_ip,
+    normalise_mac,
+    resolve_capture_interface,
+)
 
 log = logging.getLogger(__name__)
 
@@ -101,6 +109,9 @@ class BasePacketSource(ABC):
     def __init__(self, cfg: Optional[AppConfig] = None):
         self.cfg = cfg or get_config()
         self.interface = ""
+        #: What the capture backend is given for :attr:`interface`. Equal to it
+        #: everywhere except Windows, where tshark needs the NPF device path.
+        self.capture_device = ""
         self.bpf_filter = ""
         self._stop = threading.Event()
         self.packets_seen = 0
@@ -137,6 +148,122 @@ class BasePacketSource(ABC):
 # =========================================================================== #
 # Real capture
 # =========================================================================== #
+def _ensure_event_loop() -> None:
+    """Give the calling thread a current asyncio event loop.
+
+    PySShark calls ``asyncio.get_event_loop_policy().get_event_loop()`` while
+    building a capture. That used to create a loop on demand; Python 3.10
+    deprecated it outside the main thread, 3.12 deprecated it everywhere, and
+    from 3.14 it raises::
+
+        RuntimeError: There is no current event loop in thread 'MainThread'.
+
+    PyShark has not caught up, so the loop has to exist before it looks. Every
+    thread needs its own -- a loop belongs to the thread that created it -- so
+    this is called both where the capture is built and where it is read.
+    """
+    try:
+        asyncio.get_event_loop_policy().get_event_loop()
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        log.debug("Created an asyncio event loop for thread %r",
+                  threading.current_thread().name)
+
+
+def capture_selftest(interface: str = "", tshark_path: str = "",
+                     seconds: int = 8) -> Dict[str, Any]:
+    """Run tshark directly and report exactly what it does.
+
+    When a capture yields nothing, the question is whether tshark can capture
+    at all on this machine or whether the platform is driving it wrongly. This
+    removes AETHRA-SEC, PyShark and asyncio from the picture and asks tshark
+    on its own -- so the answer names the real culprit instead of implicating
+    whichever layer is easiest to blame.
+    """
+    result: Dict[str, Any] = {
+        "tshark": "", "version": "", "interfaces": [], "interface": interface,
+        "device": "", "packets": 0, "returncode": None, "stderr": "",
+        "verdict": "", "hint": "",
+    }
+
+    binary = find_tshark(tshark_path)
+    result["tshark"] = binary
+    if not binary:
+        result["verdict"] = "tshark not found"
+        result["hint"] = ("Install Wireshark and make sure tshark is on PATH, "
+                          "or set [integrations] tshark_path in settings.ini.")
+        return result
+    result["version"] = tshark_version(binary)
+
+    known = _tshark_interfaces(tshark_path)
+    result["interfaces"] = [e["friendly"] or e["device"] for e in known]
+    if not known:
+        result["verdict"] = "tshark lists no capture interfaces"
+        result["hint"] = ("On Windows this means Npcap is not installed or the "
+                          "service is not running. Reinstall Wireshark and tick "
+                          "Npcap. On Linux, grant dumpcap CAP_NET_RAW.")
+        return result
+
+    chosen = interface or default_interface()
+    result["interface"] = chosen
+    device = resolve_capture_interface(chosen, tshark_path)
+    result["device"] = device
+
+    if not any(device in (e["device"], e["friendly"]) for e in known):
+        result["verdict"] = f"tshark has no interface called {chosen!r}"
+        result["hint"] = "Choose one of the interfaces listed above."
+        return result
+
+    try:
+        proc = subprocess.run(
+            [binary, "-i", device, "-a", f"duration:{seconds}", "-c", "20",
+             "-q", "-z", "io,stat,0"],
+            capture_output=True, text=True, timeout=seconds + 20,
+            creationflags=(0x08000000 if sys.platform.startswith("win") else 0))
+    except subprocess.TimeoutExpired:
+        result["verdict"] = "tshark did not exit"
+        result["hint"] = "The adapter may be wedged; try another interface."
+        return result
+
+    result["returncode"] = proc.returncode
+    result["stderr"] = (proc.stderr or "").strip()[:600]
+
+    # tshark's own "N packets captured" is authoritative; the io,stat total
+    # counts only what fell inside the stat interval and reads low.
+    counted = re.search(r"(\d+)\s+packets? captured", proc.stderr or "")
+    if counted:
+        result["packets"] = int(counted.group(1))
+    else:
+        match = re.search(r"\|\s*<>\s*\|\s*(\d+)\s*\|", proc.stdout or "")
+        result["packets"] = int(match.group(1)) if match else 0
+
+    if proc.returncode != 0:
+        result["verdict"] = "tshark failed to capture"
+        low = result["stderr"].lower()
+        if "permission" in low or "not allowed" in low or "access" in low:
+            result["hint"] = ("Run as Administrator (Windows) or as root / with "
+                              "CAP_NET_RAW on dumpcap (Linux).")
+        elif "npf" in low or "npcap" in low or "no such" in low:
+            result["hint"] = ("Npcap is not installed or not running. Reinstall "
+                              "Wireshark with the Npcap option enabled.")
+        else:
+            result["hint"] = "See the tshark error above."
+    elif result["packets"] == 0:
+        result["verdict"] = "tshark ran cleanly but captured nothing"
+        result["hint"] = (
+            "The interface is real and permitted but produced no traffic. On "
+            "Wi-Fi this is common: Npcap must be installed with WinPcap "
+            "compatibility, and some wireless drivers will not capture in "
+            "managed mode at all. Try a wired adapter, or generate traffic "
+            "while the test runs.")
+    else:
+        result["verdict"] = "capture works"
+        result["hint"] = ("tshark captured traffic on this interface, so live "
+                          "monitoring should populate.")
+    return result
+
+
 class PySharkSource(BasePacketSource):
     source_mode = SourceMode.REAL
 
@@ -152,10 +279,34 @@ class PySharkSource(BasePacketSource):
                 hint="Install Wireshark (https://www.wireshark.org/download.html). "
                      "On Windows also install Npcap. Then restart AETHRA-SEC.")
         self._capture = None
+        self._opened = False
 
     def open(self, interface: str = "", bpf_filter: str = "") -> None:
         self.interface = interface or self.cfg.integrations.capture_interface \
             or default_interface()
+        # Kept apart deliberately: `interface` is what the operator chose and
+        # what every label, log line and database row shows; `capture_device`
+        # is what tshark is given. They differ on Windows.
+        self.capture_device = resolve_capture_interface(
+            self.interface, self.cfg.integrations.tshark_path)
+        if self.capture_device != self.interface:
+            log.debug("Capturing on %s (%s)", self.capture_device, self.interface)
+
+        # Fail loudly on an interface tshark does not have. Left alone, tshark
+        # accepts the name, captures nothing and never exits -- which the
+        # console can only render as a working capture on a silent network.
+        known = _tshark_interfaces(self.cfg.integrations.tshark_path)
+        if known and not any(self.capture_device in (e["device"], e["friendly"])
+                             for e in known):
+            offered = ", ".join(sorted(
+                {e["friendly"] or e["device"] for e in known})[:8])
+            raise CaptureError(
+                f"tshark cannot capture on '{self.interface}'",
+                detail=f"Interfaces tshark offers: {offered}",
+                hint="On Windows this usually means Npcap is not installed, "
+                     "or the adapter is disconnected. Pick another interface "
+                     "or reinstall Wireshark with Npcap.")
+
         self.bpf_filter = bpf_filter or self.cfg.integrations.capture_bpf
         self._stop.clear()
 
@@ -167,11 +318,22 @@ class PySharkSource(BasePacketSource):
                      "installed. On Linux, run as root or grant CAP_NET_RAW to "
                      "dumpcap.")
 
+        # The capture object is NOT built here. PyShark binds itself to the
+        # asyncio event loop of whichever thread constructs it, and on Windows
+        # that is a ProactorEventLoop whose IOCP belongs to that thread.
+        # Building it here (on_start runs on the caller's thread) and reading
+        # it from the capture reader thread does not raise -- it simply never
+        # yields a packet, which is indistinguishable from a silent network.
+        # It is built in packets(), on the thread that consumes it.
+        self._capture = None
+        self._opened = True
+
+    def _build_capture(self):
+        """Construct the PyShark capture. Call only from the reader thread."""
+        _ensure_event_loop()
         try:
-            # PyShark spawns tshark; each capture object owns its own asyncio
-            # event loop, which is why the capture runs on its own thread.
-            self._capture = _pyshark.LiveCapture(
-                interface=self.interface,
+            return _pyshark.LiveCapture(
+                interface=self.capture_device,
                 bpf_filter=self.bpf_filter or None,
                 tshark_path=self.binary,
                 use_json=False,
@@ -182,8 +344,11 @@ class PySharkSource(BasePacketSource):
                                detail=str(exc)) from exc
 
     def packets(self) -> Iterator[Dict[str, Any]]:
-        if self._capture is None:
+        if not self._opened:
             raise CaptureError("Capture source is not open")
+        # Built here, on the reader thread, so PyShark's event loop and the
+        # thread that drives it are the same one.
+        self._capture = self._build_capture()
         try:
             for raw in self._capture.sniff_continuously():
                 if self._stop.is_set():
@@ -201,6 +366,7 @@ class PySharkSource(BasePacketSource):
 
     def close(self) -> None:
         super().close()
+        self._opened = False
         if self._capture is not None:
             try:
                 self._capture.close()

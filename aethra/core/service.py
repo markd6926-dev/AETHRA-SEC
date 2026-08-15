@@ -74,7 +74,29 @@ class BackgroundService(ABC):
 
     @property
     def is_running(self) -> bool:
-        return self._state in (ServiceState.RUNNING, ServiceState.PAUSED)
+        """Whether the service thread is alive.
+
+        Deliberately the same question ``start()`` asks before refusing to
+        start again. It used to be ``_state in (RUNNING, PAUSED)``, which
+        excluded ERROR -- but a cycle that raises sets ERROR and leaves the
+        loop running, so the two disagreed exactly when something had gone
+        wrong. The console read ``is_running`` and offered "Start"; ``start()``
+        saw the live thread and refused with "already running"; and because no
+        "Stop" button was drawn there was no way out of it. A service that is
+        failing is still running -- that is what makes it stoppable.
+        """
+        thread = self._thread
+        return bool(thread and thread.is_alive())
+
+    @property
+    def is_healthy(self) -> bool:
+        """Running *and* completing its cycles. False while in ERROR."""
+        return self._state == ServiceState.RUNNING
+
+    @property
+    def is_degraded(self) -> bool:
+        """Alive, but its last cycle raised. Data will be stale or absent."""
+        return self.is_running and self._state == ServiceState.ERROR
 
     @property
     def uptime(self) -> float:
@@ -82,6 +104,13 @@ class BackgroundService(ABC):
 
     # --------------------------------------------------------- lifecycle --
     def start(self) -> bool:
+        if self.is_degraded:
+            # Starting a service whose cycles are failing is a request to
+            # recover it, not a mistake. Tear the thread down and start clean
+            # rather than refusing and leaving the operator with no next move.
+            log.info("Service %s is in error; restarting it", self.name)
+            self.stop()
+
         with self._lock:
             if self._thread and self._thread.is_alive():
                 log.debug("Service %s already running", self.name)

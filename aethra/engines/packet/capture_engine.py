@@ -31,12 +31,12 @@ from ...core.constants import (
     Topic,
 )
 from ...core.event_bus import EventBus, get_bus
-from ...core.exceptions import CaptureError
+from ...core.exceptions import AethraError, CaptureError, PrivilegeError
 from ...core.service import BackgroundService
 from ...database.repositories import RepositoryBundle
 from ...utils.concurrency import RateLimiter
 from .analyzer import TrafficAnalyzer, TrafficSnapshot
-from .pyshark_adapter import BasePacketSource, build_source
+from .pyshark_adapter import BasePacketSource, SimulatedSource, build_source
 
 log = logging.getLogger(__name__)
 
@@ -76,6 +76,49 @@ class CaptureEngine(BackgroundService):
         self.persist = True
         self.dropped = 0
         self.batch_size = max(10, self.cfg.integrations.capture_persist_every)
+        #: Why live capture was abandoned, when it was. Surfaced in the UI so
+        #: a simulated badge always has a reason behind it.
+        self.last_source_error = ""
+
+    def _open_source(self) -> None:
+        """Open the packet source, degrading to simulation if the live one fails.
+
+        ``build_source`` can only test what is knowable up front -- pyshark
+        imported, tshark on PATH, capture privileges held. Opening the
+        interface is where the rest surfaces: an adapter that disappeared, a
+        driver that refuses, or PyShark failing against a Python it does not
+        support yet. Those arrived as a dead Live Traffic view, because a
+        failure here aborted the whole service.
+
+        Every other subsystem in the platform falls back to simulation and
+        badges itself; capture was the exception only because this path was
+        not covered. The fallback is still refused when the operator asked for
+        real capture explicitly, or disabled simulated mode -- silently
+        substituting generated packets for a lab exercise that requires real
+        ones would be far worse than failing.
+        """
+        try:
+            self.source.open(self.interface, self.bpf_filter)
+            return
+        except (CaptureError, PrivilegeError) as exc:
+            mode = (self.cfg.integrations.capture_mode or "auto").lower()
+            if mode == "real" or not self.cfg.security.allow_simulated_mode:
+                raise
+            if self.source.source_mode == SourceMode.SIMULATED:
+                raise          # already simulating; nothing left to fall back to
+
+            log.warning("Live capture could not open (%s) -- falling back to "
+                        "simulation", getattr(exc, "message", exc))
+            self.last_source_error = str(getattr(exc, "message", exc))
+
+        self._source = SimulatedSource(self.cfg)
+        self._source.open(self.interface, self.bpf_filter)
+        self.bus.publish(Topic.SERVICE_STATE, {
+            "service": self.name,
+            "display_name": self.display_name,
+            "state": str(ServiceState.RUNNING),
+            "error": f"Live capture unavailable: {self.last_source_error}",
+        }, source=self.name)
 
     # ------------------------------------------------------------- source --
     @property
@@ -89,12 +132,48 @@ class CaptureEngine(BackgroundService):
         return self.source.source_mode
 
     @property
+    def unavailable_reason(self) -> str:
+        """Why capture cannot run, or "" when it can.
+
+        Non-empty means tshark is missing and simulation is switched off, so
+        there is no source to read at all.
+        """
+        try:
+            self.source
+            return ""
+        except AethraError as exc:
+            return exc.message
+        except Exception as exc:                 # pragma: no cover - defensive
+            return str(exc)
+
+    @property
     def is_simulated(self) -> bool:
-        return self.source_mode == SourceMode.SIMULATED
+        """Whether packets would be generated rather than captured.
+
+        A status question, so it answers rather than raising. A source that
+        cannot be built is unavailable rather than simulated -- see
+        :attr:`unavailable_reason`.
+        """
+        try:
+            return self.source_mode == SourceMode.SIMULATED
+        except Exception:
+            return False
 
     def availability(self) -> Dict[str, Any]:
+        """Describe the capture source without ever raising.
+
+        Building the source raises when tshark is missing and simulation is
+        disallowed. This method is what the health monitor calls, so it must
+        report that state rather than propagate it.
+        """
         info = BasePacketSource.availability()
-        info["mode"] = str(self.source_mode)
+        try:
+            info["mode"] = str(self.source_mode)
+        except Exception as exc:
+            info["mode"] = "UNAVAILABLE"
+            info["error"] = getattr(exc, "message", str(exc))
+        if self.last_source_error:
+            info["fallback_reason"] = self.last_source_error
         return info
 
     def add_hook(self, hook: PacketHook) -> None:
@@ -114,7 +193,7 @@ class CaptureEngine(BackgroundService):
         self.persist = persist
 
     def on_start(self) -> None:
-        self.source.open(self.interface, self.bpf_filter)
+        self._open_source()
         self.interface = self.source.interface
         self.bpf_filter = self.source.bpf_filter
         self.analyzer.reset()
@@ -178,9 +257,14 @@ class CaptureEngine(BackgroundService):
                 if self._stop.is_set():
                     break
                 if self._pause.is_set():
-                    # Paused means "stop showing me", not "stop capturing" --
-                    # the analyser keeps counting so rates stay accurate.
-                    self.analyzer.observe(packet)
+                    # Paused means "stop showing me", not "stop monitoring".
+                    # Counting, persistence and the detectors all carry on;
+                    # only the live view stops moving. Skipping the rest of
+                    # _handle used to drop paused packets from the database and
+                    # hide them from the heuristics, so pausing the view left
+                    # the packet counter describing rows that were never
+                    # written and quietly disabled detection while it lasted.
+                    self._handle(packet, display=False)
                     continue
                 self._handle(packet)
         except CaptureError as exc:
@@ -195,14 +279,21 @@ class CaptureEngine(BackgroundService):
                 log.exception("Capture loop crashed")
                 self._set_state(ServiceState.ERROR, str(exc))
 
-    def _handle(self, packet: Dict[str, Any]) -> None:
+    def _handle(self, packet: Dict[str, Any], *, display: bool = True) -> None:
+        """Process one packet. ``display=False`` while the view is paused.
+
+        Everything that makes the packet *count* -- the analyser, the
+        detectors, the database -- runs either way. Only the two steps that
+        move the live view are skipped, because those are what pause is for.
+        """
         packet.setdefault("ts", datetime.now())
         packet["capture_id"] = self.capture_id
 
         self.analyzer.observe(packet)
 
-        with self._ring_lock:
-            self._ring.append(packet)
+        if display:
+            with self._ring_lock:
+                self._ring.append(packet)
 
         for hook in self._hooks:
             try:
@@ -220,7 +311,7 @@ class CaptureEngine(BackgroundService):
         # Publishing every packet would swamp the UI queue at high rates. The
         # limiter keeps the live view responsive; the ring buffer still holds
         # everything for the table to read.
-        if self._publish_limiter.allow():
+        if display and self._publish_limiter.allow():
             self.bus.publish(Topic.CAPTURE_PACKET, packet, source="capture")
 
     def _flush(self, force: bool = False) -> int:

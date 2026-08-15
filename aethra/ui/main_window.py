@@ -70,6 +70,11 @@ class MainWindow(ctk.CTk):
         self._apply_geometry()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
+        #: Set when the console closes because somebody signed out rather than
+        #: quit. The launcher reads it to decide whether to show the sign-in
+        #: screen again or let the process end.
+        self.sign_out_requested = False
+
         self.views: Dict[str, Any] = {}
         self.nav_buttons: Dict[str, ctk.CTkButton] = {}
         self.active_view: str = ""
@@ -496,11 +501,27 @@ class MainWindow(ctk.CTk):
 
     # ------------------------------------------------------------ shutdown --
     def sign_out(self, expired: bool = False) -> None:
+        """Close the console and hand control back to the sign-in screen.
+
+        The platform itself stays up: only the per-user work stops. Capture is
+        attributed to the operator who started it, so it must not carry across
+        into the next session, but the database, the event bus and the shared
+        services are the same ones the next sign-in will use.
+        """
+        self.sign_out_requested = True
         try:
             self.platform.stop_monitoring()
             self.platform.auth.logout(reason="EXPIRED" if expired else "LOGOUT")
         except Exception:
             log.debug("Sign-out failed", exc_info=True)
+        try:
+            # Without this the queue stays subscribed to the bus after the
+            # window is gone. It never mattered while sign-out ended the
+            # process; now that the console can be reopened, every session
+            # would leave one behind, filling up and dropping events.
+            self.platform.bus.release(self.queue)
+        except Exception:
+            log.debug("Releasing the event queue failed", exc_info=True)
         self.destroy()
 
     def on_close(self) -> None:

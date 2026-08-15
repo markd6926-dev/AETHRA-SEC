@@ -39,18 +39,50 @@ application in which all of those tools feed one correlated picture of the netwo
 
 ## Quick start
 
+### Windows
+
+Double-click **`run.bat`**, or from a prompt:
+
+```bat
+run.bat
+```
+
+On first run it creates a virtual environment, installs dependencies, builds the
+database with a demo dataset, and starts the console. Later runs skip straight to
+launching. It pauses on failure rather than closing the window, and tells you what to
+fix.
+
+```bat
+run.bat check      environment diagnostic, no GUI
+run.bat seed       regenerate the demo dataset
+run.bat reset      drop the database and rebuild with demo data
+run.bat install    reinstall dependencies
+run.bat test       run the test suite
+run.bat admin      restart elevated, for real scanning and capture
+```
+
+Scanning and packet capture need Administrator. Without it the platform still runs, but
+those subsystems fall back to simulation — `run.bat admin` relaunches elevated.
+
+### Any platform
+
 ```bash
 python -m venv .venv
-.venv\Scripts\activate            # Windows
+.venv\Scripts\activate                        # Windows
+source .venv/bin/activate                     # Linux / macOS
 pip install -r requirements.txt
 
 copy config\settings.example.ini config\settings.ini   # then edit credentials
 
-python -m aethra.database.bootstrap --seed   # create schema + demo data
+python -m aethra.database.bootstrap --seed    # create schema + demo data
 python main.py
 ```
 
 Default credentials created by the seeder: `admin` / `Admin@123` (change on first login).
+
+Tkinter is the one dependency pip cannot supply — it ships with Python. If the interface
+will not start, reinstall Python with the *tcl/tk and IDLE* option enabled
+(`sudo apt install python3-tk` on Debian/Ubuntu).
 
 ### Running without MySQL, Nmap, Snort or root
 
@@ -84,7 +116,8 @@ snort_mode = auto    ; auto | real | simulated
 | Document | Contents |
 |---|---|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Layering, event bus, threading model, class structure |
-| [`docs/DATABASE.md`](docs/DATABASE.md) | Full normalized schema, keys, indexes, ER overview |
+| [`docs/DATABASE.md`](docs/DATABASE.md) | Full normalized schema, keys, indexes, relationship map |
+| [`docs/ERD.md`](docs/ERD.md) | Entity relationship diagram, per subject area, generated from `schema.py` |
 | [`docs/UI_DESIGN.md`](docs/UI_DESIGN.md) | Screen-by-screen layout, theme tokens, widget catalogue |
 | [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) | Nmap / PyShark / Snort integration strategy |
 | [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) | Phased build plan, milestones, test strategy |
@@ -93,6 +126,7 @@ snort_mode = auto    ; auto | real | simulated
 ## Repository layout
 
 ```
+run.bat                    Windows launcher: setup, database, start
 main.py                    Application entry point
 aethra/
   core/                    Config, event bus, logging, service registry

@@ -1,12 +1,15 @@
 """Scanning, packet, detection, correlation and mitigation engines."""
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
+import threading
 import time
 
 import pytest
 
 from aethra.core.constants import AttackCategory, Severity, SourceMode, Topic
+from aethra.core.exceptions import CaptureError
 from aethra.engines.correlation import CorrelationEngine
 from aethra.engines.correlation.rules import (
     BruteForceRule,
@@ -19,6 +22,7 @@ from aethra.engines.detection.categorizer import escalate, severity_for_priority
 from aethra.engines.detection.snort_client import SimulatedSnortClient
 from aethra.engines.mitigation import MitigationRecommender, knowledge_base
 from aethra.engines.packet import SimulatedSource, TrafficAnalyzer, classify
+from aethra.engines.packet.pyshark_adapter import _ensure_event_loop
 from aethra.engines.scanning import ScanEngine, ScanRequest, assess_host, assess_port
 
 
@@ -179,6 +183,187 @@ class TestScanEngine:
 # =========================================================================== #
 # Packet engine
 # =========================================================================== #
+class TestCaptureSourceFallback:
+    """Reported as "live traffic is not working" -- a dead Live Traffic view.
+
+    PyShark calls ``asyncio.get_event_loop()`` while building a capture, which
+    raises from Python 3.14 onward. The exception escaped ``on_start``, the
+    capture service never started, and the whole pillar was dead.
+    """
+
+    def _broken_live_source(self, cfg):
+        class BrokenLive(SimulatedSource):
+            source_mode = SourceMode.REAL
+
+            def open(self, interface="", bpf_filter=""):
+                raise CaptureError(
+                    "Failed to open the capture interface",
+                    detail="There is no current event loop in thread 'MainThread'.")
+        return BrokenLive(cfg)
+
+    def test_event_loop_helper_satisfies_the_call_pyshark_makes(self):
+        results = {}
+
+        def worker():
+            try:
+                asyncio.get_event_loop_policy().get_event_loop()
+                results["before"] = "loop already present"
+            except RuntimeError as exc:
+                results["before"] = str(exc)
+            _ensure_event_loop()
+            # Must not raise now -- this is the exact call that failed.
+            results["after"] = asyncio.get_event_loop_policy().get_event_loop()
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+
+        assert "no current event loop" in results["before"]
+        assert results["after"] is not None
+
+    def test_event_loop_helper_is_idempotent(self):
+        loops = []
+
+        def worker():
+            _ensure_event_loop()
+            loops.append(asyncio.get_event_loop_policy().get_event_loop())
+            _ensure_event_loop()
+            loops.append(asyncio.get_event_loop_policy().get_event_loop())
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+        assert loops[0] is loops[1], "a working loop was replaced"
+
+    def test_capture_falls_back_to_simulation_when_the_interface_will_not_open(
+            self, platform, admin):
+        engine = platform.capture_engine
+        engine._source = self._broken_live_source(engine.cfg)
+
+        assert platform.monitor.start("Ethernet", "") is True
+        time.sleep(0.4)
+        assert engine.is_running
+        assert engine.is_simulated
+        assert "Failed to open the capture interface" in engine.last_source_error
+        platform.monitor.stop()
+
+    def test_fallback_is_refused_when_real_capture_was_demanded(self, platform):
+        """A lab exercise that needs real packets must not get invented ones."""
+        engine = platform.capture_engine
+        engine._source = self._broken_live_source(engine.cfg)
+        engine.cfg.integrations.capture_mode = "real"
+        try:
+            with pytest.raises(CaptureError):
+                engine.on_start()
+        finally:
+            engine.cfg.integrations.capture_mode = "auto"
+
+    def test_fallback_is_refused_when_simulation_is_disabled(self, platform):
+        engine = platform.capture_engine
+        engine._source = self._broken_live_source(engine.cfg)
+        engine.cfg.security.allow_simulated_mode = False
+        try:
+            with pytest.raises(CaptureError):
+                engine.on_start()
+        finally:
+            engine.cfg.security.allow_simulated_mode = True
+
+    def test_capture_is_built_on_the_thread_that_reads_it(self, monkeypatch, config):
+        """PyShark binds to the event loop of whichever thread builds it.
+
+        On Windows that loop is a ProactorEventLoop whose IOCP belongs to that
+        thread. Building the capture in open() -- which runs on the caller's
+        thread -- and iterating it on the capture reader thread does not raise;
+        it simply never yields a packet. Zero packets, no error, indefinitely,
+        which the console can only show as a healthy capture on a silent
+        network. The two must happen on one thread.
+        """
+        from aethra.engines.packet import pyshark_adapter as adapter
+
+        built_on, read_on = [], []
+
+        class FakeCapture:
+            def sniff_continuously(self):
+                read_on.append(threading.current_thread().name)
+                return iter(())
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(adapter, "PYSHARK_AVAILABLE", True)
+        monkeypatch.setattr(adapter, "find_tshark", lambda p="": "/usr/bin/tshark")
+        monkeypatch.setattr(adapter, "can_capture", lambda: True)
+        monkeypatch.setattr(adapter, "_tshark_interfaces", lambda p="": [])
+        monkeypatch.setattr(adapter, "resolve_capture_interface",
+                            lambda name, path="": name)
+
+        source = adapter.PySharkSource(config)
+        monkeypatch.setattr(source, "_build_capture", lambda: (
+            built_on.append(threading.current_thread().name) or FakeCapture()))
+
+        source.open("eth0", "")
+        assert not built_on, "the capture was built during open(), on the wrong thread"
+
+        def reader():
+            list(source.packets())
+
+        thread = threading.Thread(target=reader, name="aethra-capture-reader")
+        thread.start()
+        thread.join(timeout=5)
+
+        assert built_on and read_on, "the capture was never built or read"
+        assert built_on[0] == read_on[0] == "aethra-capture-reader", (
+            f"built on {built_on[0]!r} but read on {read_on[0]!r} -- PyShark's "
+            f"event loop would belong to the wrong thread")
+
+    def test_unknown_interface_fails_loudly_instead_of_capturing_silence(
+            self, monkeypatch, config):
+        """tshark accepts a name it does not have, then captures nothing.
+
+        It does not error and does not exit, so the only visible result is a
+        healthy-looking capture stuck at zero packets. Rejecting the name up
+        front turns that into something the operator can act on -- and lets
+        the engine fall back to simulation rather than sitting mute.
+        """
+        from aethra.engines.packet import pyshark_adapter as adapter
+
+        monkeypatch.setattr(adapter, "PYSHARK_AVAILABLE", True)
+        monkeypatch.setattr(adapter, "find_tshark", lambda p="": "/usr/bin/tshark")
+        monkeypatch.setattr(adapter, "can_capture", lambda: True)
+        monkeypatch.setattr(
+            adapter, "_tshark_interfaces",
+            lambda p="": [{"device": r"\Device\NPF_{AAAA}", "friendly": "Wi-Fi"}])
+        monkeypatch.setattr(adapter, "resolve_capture_interface",
+                            lambda name, path="": name)
+
+        source = adapter.PySharkSource(config)
+        with pytest.raises(CaptureError) as excinfo:
+            source.open("Bluetooth", "")
+
+        message = excinfo.value.user_message()
+        assert "Bluetooth" in message
+        assert "Wi-Fi" in message, "the operator is not told what is available"
+
+    def test_start_failure_is_not_reported_as_already_running(self, platform, admin):
+        """The message that sent operators chasing a capture that was not there.
+
+        `start()` returns False both when a capture is genuinely live and when
+        `on_start()` raised; reporting them identically meant a failed start
+        said "Capture is already running" while the view read "Stopped".
+        """
+        engine = platform.capture_engine
+        engine._source = self._broken_live_source(engine.cfg)
+        engine.cfg.security.allow_simulated_mode = False
+        try:
+            with pytest.raises(CaptureError) as excinfo:
+                platform.monitor.start("Ethernet", "")
+        finally:
+            engine.cfg.security.allow_simulated_mode = True
+
+        assert not engine.is_running
+        assert "already running" not in str(excinfo.value).lower()
+
+
 class TestPacketClassification:
     @pytest.mark.parametrize("highest,transport,sport,dport,expected", [
         ("HTTP", "TCP", 51234, 80, "HTTP"),
@@ -668,3 +853,136 @@ class TestRecommender:
         coverage = recommender.coverage()
         assert coverage["open_threats"] == 1
         assert coverage["coverage_percent"] == 100.0
+
+
+class TestMissingToolsDoNotBreakStatusReporting:
+    """Real-data-only mode with a tool missing must still start.
+
+    ``build_adapter`` correctly refuses to substitute generated findings when
+    ``allow_simulated_mode`` is off. That refusal used to escape through
+    ``is_simulated`` -- a status property -- and killed the app while the login
+    window was drawing, locking the operator out of the settings and
+    diagnostics screens that would have explained it.
+    """
+
+    @staticmethod
+    def _engine(repos, config, monkeypatch):
+        from aethra.engines.scanning import nmap_adapter
+        from aethra.engines.scanning.scan_engine import ScanEngine
+
+        monkeypatch.setattr(nmap_adapter, "find_nmap", lambda path="": "")
+        config.integrations.nmap_mode = "auto"
+        config.security.allow_simulated_mode = False
+        return ScanEngine(repos, cfg=config)
+
+    def test_is_simulated_answers_instead_of_raising(self, repos, config, monkeypatch):
+        engine = self._engine(repos, config, monkeypatch)
+        assert engine.is_simulated is False
+
+    def test_a_missing_tool_is_reported_as_unavailable_not_simulated(
+            self, repos, config, monkeypatch):
+        """An absent scanner produces no data; badging it "generated" is a lie."""
+        engine = self._engine(repos, config, monkeypatch)
+        assert engine.is_simulated is False
+        assert "nmap" in engine.unavailable_reason.lower()
+
+    def test_availability_still_describes_the_failure(self, repos, config, monkeypatch):
+        engine = self._engine(repos, config, monkeypatch)
+        info = engine.availability()
+        assert info["mode"] == "UNAVAILABLE"
+        assert info.get("error")
+
+    def test_a_working_engine_reports_no_reason(self, repos, config):
+        from aethra.engines.scanning.scan_engine import ScanEngine
+
+        config.integrations.nmap_mode = "simulated"
+        engine = ScanEngine(repos, cfg=config)
+        assert engine.unavailable_reason == ""
+        assert engine.is_simulated is True
+
+
+class TestPausingOnlyPausesTheDisplay:
+    """Pause freezes the live view, not the monitoring behind it.
+
+    Capture deliberately keeps running while the operator pauses -- a security
+    console that stops watching the wire because somebody wanted to read a
+    packet would miss whatever happened next, and would leave a hole in the
+    traffic baseline. But the paused branch skipped the whole of _handle apart
+    from the analyser, so paused packets were counted and then thrown away:
+    never written to the database, and never shown to the detectors.
+    """
+
+    @staticmethod
+    def _engine(repos, config):
+        from aethra.engines.packet.capture_engine import CaptureEngine
+
+        config.integrations.capture_mode = "simulated"
+        engine = CaptureEngine(repos, cfg=config)
+        engine.capture_id = repos.captures.open(
+            user_id=None, interface="test", source_mode=SourceMode.SIMULATED)
+        return engine
+
+    @staticmethod
+    def _packet(number):
+        return {"frame_number": number, "src_ip": "10.0.0.1", "dst_ip": "10.0.0.2",
+                "protocol": "TCP", "length": 100, "src_port": 1000,
+                "dst_port": 80, "info": f"packet {number}"}
+
+    def test_paused_packets_are_still_persisted(self, repos, config):
+        engine = self._engine(repos, config)
+        engine._handle(self._packet(1))
+        engine._handle(self._packet(2), display=False)   # paused
+        engine._flush(force=True)
+
+        stored = repos.db.query(
+            "SELECT frame_number FROM packets WHERE capture_id = %s",
+            (engine.capture_id,))
+        assert len(stored) == 2, "a packet seen while paused was never written"
+
+    def test_the_counter_matches_what_was_written(self, repos, config):
+        """The session row records the analyser's total, so they must agree."""
+        engine = self._engine(repos, config)
+        for number in range(1, 6):
+            engine._handle(self._packet(number), display=number > 3)
+        engine._flush(force=True)
+
+        stored = repos.db.query(
+            "SELECT id FROM packets WHERE capture_id = %s", (engine.capture_id,))
+        assert engine.analyzer.total_packets == len(stored)
+
+    def test_detectors_still_see_paused_packets(self, repos, config):
+        """Pausing the view must not switch intrusion detection off."""
+        engine = self._engine(repos, config)
+        seen = []
+        engine.add_hook(seen.append)
+
+        engine._handle(self._packet(1), display=False)
+        engine._handle(self._packet(2), display=False)
+        assert len(seen) == 2
+
+    def test_the_live_view_does_stop(self, repos, config):
+        """The half that pause is actually for."""
+        engine = self._engine(repos, config)
+        engine._handle(self._packet(1))
+        before = len(engine.recent_packets())
+
+        for number in range(2, 8):
+            engine._handle(self._packet(number), display=False)
+        assert len(engine.recent_packets()) == before
+
+    def test_published_events_stop_while_paused(self, repos, config, bus):
+        engine = self._engine(repos, config)
+        queue = bus.queue_for(str(Topic.CAPTURE_PACKET), name="test")
+        try:
+            engine._handle(self._packet(1), display=False)
+            engine._handle(self._packet(2), display=False)
+            assert queue.drain(limit=10) == []
+        finally:
+            bus.release(queue)
+
+    def test_counting_continues_while_paused(self, repos, config):
+        """The existing intent: rates and the baseline stay accurate."""
+        engine = self._engine(repos, config)
+        engine._handle(self._packet(1), display=False)
+        engine._handle(self._packet(2), display=False)
+        assert engine.analyzer.total_packets == 2

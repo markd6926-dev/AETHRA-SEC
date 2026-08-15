@@ -1,0 +1,25 @@
+# Normalise text files in the repository, and let git pick the working-copy
+# ending per platform.
+* text=auto
+
+# Windows scripts must keep CRLF. cmd.exe can misparse a batch file with bare
+# LF endings -- labels and goto targets are where it shows up -- so pin these
+# regardless of the checkout platform.
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+*.ps1  text eol=crlf
+
+# Shell scripts must keep LF, or the shebang line carries a stray CR and the
+# kernel reports "bad interpreter".
+*.sh   text eol=lf
+
+# Generated SQL and docs are plain text.
+*.sql  text
+*.md   text
+
+# Binary, never diffed or line-ending converted.
+*.png  binary
+*.pcap binary
+*.pcapng binary
+*.xlsx binary
+*.pdf  binary

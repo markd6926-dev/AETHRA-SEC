@@ -208,7 +208,7 @@ CREATE INDEX IF NOT EXISTS "ix_ports_service_name" ON "ports" ("service_name");
 
 CREATE TABLE IF NOT EXISTS "vulnerabilities" (
     "id" INTEGER PRIMARY KEY AUTOINCREMENT,
-    "scan_host_id" INTEGER,
+    "scan_host_id" INTEGER NOT NULL,
     "port_id" INTEGER,
     "host_id" INTEGER,
     "vuln_key" TEXT NOT NULL,
@@ -341,53 +341,6 @@ CREATE INDEX IF NOT EXISTS "ix_traffic_stats_capture_id_bucket_ts" ON "traffic_s
 
 CREATE INDEX IF NOT EXISTS "ix_traffic_stats_bucket_ts" ON "traffic_stats" ("bucket_ts");
 
-CREATE TABLE IF NOT EXISTS "alerts" (
-    "id" INTEGER PRIMARY KEY AUTOINCREMENT,
-    "source" TEXT NOT NULL DEFAULT 'SNORT',
-    "source_mode" TEXT DEFAULT 'REAL',
-    "gid" INTEGER DEFAULT 1,
-    "sid" INTEGER,
-    "rev" INTEGER DEFAULT 1,
-    "signature" TEXT NOT NULL,
-    "classification" TEXT,
-    "priority" INTEGER DEFAULT 3,
-    "severity" TEXT DEFAULT 'MEDIUM',
-    "category" TEXT DEFAULT 'UNKNOWN',
-    "protocol" TEXT,
-    "src_ip" TEXT,
-    "src_port" INTEGER,
-    "dst_ip" TEXT,
-    "dst_port" INTEGER,
-    "ts" TEXT NOT NULL,
-    "capture_id" INTEGER,
-    "host_id" INTEGER,
-    "threat_id" INTEGER,
-    "status" TEXT DEFAULT 'NEW',
-    "acknowledged_by" INTEGER,
-    "acknowledged_at" TEXT,
-    "verdict" TEXT,
-    "raw" TEXT,
-    FOREIGN KEY ("capture_id") REFERENCES "capture_sessions" ("id") ON DELETE SET NULL ON UPDATE CASCADE,
-    FOREIGN KEY ("host_id") REFERENCES "hosts" ("id") ON DELETE SET NULL ON UPDATE CASCADE,
-    FOREIGN KEY ("acknowledged_by") REFERENCES "users" ("id") ON DELETE SET NULL ON UPDATE CASCADE
-);
-
-CREATE INDEX IF NOT EXISTS "ix_alerts_ts" ON "alerts" ("ts");
-
-CREATE INDEX IF NOT EXISTS "ix_alerts_severity" ON "alerts" ("severity");
-
-CREATE INDEX IF NOT EXISTS "ix_alerts_category" ON "alerts" ("category");
-
-CREATE INDEX IF NOT EXISTS "ix_alerts_src_ip" ON "alerts" ("src_ip");
-
-CREATE INDEX IF NOT EXISTS "ix_alerts_dst_ip" ON "alerts" ("dst_ip");
-
-CREATE INDEX IF NOT EXISTS "ix_alerts_status" ON "alerts" ("status");
-
-CREATE INDEX IF NOT EXISTS "ix_alerts_sid" ON "alerts" ("sid");
-
-CREATE INDEX IF NOT EXISTS "ix_alerts_threat_id" ON "alerts" ("threat_id");
-
 CREATE TABLE IF NOT EXISTS "threats" (
     "id" INTEGER PRIMARY KEY AUTOINCREMENT,
     "threat_key" TEXT NOT NULL,
@@ -436,6 +389,54 @@ CREATE INDEX IF NOT EXISTS "ix_threats_category" ON "threats" ("category");
 CREATE INDEX IF NOT EXISTS "ix_threats_last_seen" ON "threats" ("last_seen");
 
 CREATE INDEX IF NOT EXISTS "ix_threats_src_ip" ON "threats" ("src_ip");
+
+CREATE TABLE IF NOT EXISTS "alerts" (
+    "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+    "source" TEXT NOT NULL DEFAULT 'SNORT',
+    "source_mode" TEXT DEFAULT 'REAL',
+    "gid" INTEGER DEFAULT 1,
+    "sid" INTEGER,
+    "rev" INTEGER DEFAULT 1,
+    "signature" TEXT NOT NULL,
+    "classification" TEXT,
+    "priority" INTEGER DEFAULT 3,
+    "severity" TEXT DEFAULT 'MEDIUM',
+    "category" TEXT DEFAULT 'UNKNOWN',
+    "protocol" TEXT,
+    "src_ip" TEXT,
+    "src_port" INTEGER,
+    "dst_ip" TEXT,
+    "dst_port" INTEGER,
+    "ts" TEXT NOT NULL,
+    "capture_id" INTEGER,
+    "host_id" INTEGER,
+    "threat_id" INTEGER,
+    "status" TEXT DEFAULT 'NEW',
+    "acknowledged_by" INTEGER,
+    "acknowledged_at" TEXT,
+    "verdict" TEXT,
+    "raw" TEXT,
+    FOREIGN KEY ("capture_id") REFERENCES "capture_sessions" ("id") ON DELETE SET NULL ON UPDATE CASCADE,
+    FOREIGN KEY ("host_id") REFERENCES "hosts" ("id") ON DELETE SET NULL ON UPDATE CASCADE,
+    FOREIGN KEY ("acknowledged_by") REFERENCES "users" ("id") ON DELETE SET NULL ON UPDATE CASCADE,
+    FOREIGN KEY ("threat_id") REFERENCES "threats" ("id") ON DELETE SET NULL ON UPDATE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS "ix_alerts_ts" ON "alerts" ("ts");
+
+CREATE INDEX IF NOT EXISTS "ix_alerts_severity" ON "alerts" ("severity");
+
+CREATE INDEX IF NOT EXISTS "ix_alerts_category" ON "alerts" ("category");
+
+CREATE INDEX IF NOT EXISTS "ix_alerts_src_ip" ON "alerts" ("src_ip");
+
+CREATE INDEX IF NOT EXISTS "ix_alerts_dst_ip" ON "alerts" ("dst_ip");
+
+CREATE INDEX IF NOT EXISTS "ix_alerts_status" ON "alerts" ("status");
+
+CREATE INDEX IF NOT EXISTS "ix_alerts_sid" ON "alerts" ("sid");
+
+CREATE INDEX IF NOT EXISTS "ix_alerts_threat_id" ON "alerts" ("threat_id");
 
 CREATE TABLE IF NOT EXISTS "threat_evidence" (
     "id" INTEGER PRIMARY KEY AUTOINCREMENT,

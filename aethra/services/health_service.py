@@ -45,7 +45,24 @@ class HealthService(BackgroundService):
         self._last_retention = 0.0
 
     def run_cycle(self) -> None:
-        sample = self.sample()
+        # The monitor must outlive whatever it is monitoring. A probe that
+        # raises used to take the health service into ERROR on every cycle,
+        # so the one component whose job is to report a broken environment
+        # was the first to fall over in one.
+        try:
+            sample = self.sample()
+        except Exception as exc:
+            log.warning("Health sample failed: %s", exc)
+            sample = {
+                "ts": dt.datetime.now(),
+                "error": str(exc),
+                "checks": [{"check": "Health monitor", "ok": False,
+                            "detail": f"Could not complete the health sample: {exc}",
+                            "hint": "Run Settings > Diagnostics for detail."}],
+            }
+            self.last_sample = sample
+            self.bus.publish(Topic.HEALTH_TICK, sample, source="health")
+            return
         self.last_sample = sample
         self.bus.publish(Topic.HEALTH_TICK, sample, source="health")
         self._check_thresholds(sample)
