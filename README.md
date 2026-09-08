@@ -122,6 +122,7 @@ snort_mode = auto    ; auto | real | simulated
 | [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) | Nmap / PyShark / Snort integration strategy |
 | [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) | Phased build plan, milestones, test strategy |
 | [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) | Operator manual and lab exercises |
+| [`docs/SERVER_RECOMMENDATION.md`](docs/SERVER_RECOMMENDATION.md) | Server hardware sizing and selection for a lab deployment |
 
 ## Repository layout
 
